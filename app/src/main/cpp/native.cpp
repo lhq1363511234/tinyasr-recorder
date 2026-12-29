@@ -3,6 +3,9 @@
 #include <vector>
 #include <cstdio>
 #include <cstring>
+#include <strings.h>
+#include <android/log.h>
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "JideASR", __VA_ARGS__)
 #include "tinyasr.h"
 
 // Extract "text" fields from tinyasr JSON word arrays and join them.
@@ -69,7 +72,21 @@ Java_com_vinci_tinyrecorder_MainActivity_nativeTranscribe(JNIEnv* env, jobject, 
     } else {
         if (pp && pp[0]) { char e2[256] = {0}; tinyasr_set_para_file(m, pp, e2, sizeof e2); }
         tinyasr_set_threads(m, 2);
-        tinyasr_file* f = tinyasr_file_new(m, "zh-Hans", 0, err, sizeof err);
+        // 语言码以模型实际清单为准：优先 zh-Hans，其次任一 zh*，再退第一个
+        const char* lang = "zh-Hans";
+        uint32_t nl = tinyasr_lang_count(m);
+        bool hasZhHans = false; const char* firstZh = nullptr; const char* first = nullptr;
+        for (uint32_t i = 0; i < nl; i++) {
+            const char* l = tinyasr_lang(m, i);
+            if (!l) continue;
+            if (!first) first = l;
+            if (strcasecmp(l, "zh-Hans") == 0) hasZhHans = true;
+            if (!firstZh && strncasecmp(l, "zh", 2) == 0) firstZh = l;
+            LOGI("model lang[%u]=%s", i, l);
+        }
+        if (!hasZhHans) lang = firstZh ? firstZh : (first ? first : "zh-Hans");
+        LOGI("transcribe lang=%s samples=%d", lang, (int)env->GetArrayLength(pcm));
+        tinyasr_file* f = tinyasr_file_new(m, lang, 0, err, sizeof err);
         if (!f) {
             result = std::string("转写初始化失败: ") + err;
         } else {
@@ -80,11 +97,12 @@ Java_com_vinci_tinyrecorder_MainActivity_nativeTranscribe(JNIEnv* env, jobject, 
                 env->GetFloatArrayRegion(pcm, off, chunk, buf.data());
                 tinyasr_file_push(f, buf.data(), (size_t)chunk);
                 const char* j;
-                while ((j = tinyasr_file_next(f)) != nullptr) result += extractText(j);
+                while ((j = tinyasr_file_next(f)) != nullptr) { LOGI("piece json=%s", j); result += extractText(j); }
             }
             tinyasr_file_finish(f);
             const char* j;
-            while ((j = tinyasr_file_next(f)) != nullptr) result += extractText(j);
+            while ((j = tinyasr_file_next(f)) != nullptr) { LOGI("final json=%s", j); result += extractText(j); }
+            LOGI("result chars=%d", (int)result.size());
             tinyasr_file_free(f);
         }
         tinyasr_free(m);
