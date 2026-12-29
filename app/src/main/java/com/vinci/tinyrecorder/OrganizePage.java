@@ -101,8 +101,9 @@ public final class OrganizePage {
         final long fCat = catId;
 
         content.addView(Design.text(ctx, pal, title.isEmpty() ? "无题" : title, 20, pal.text, true));
+        // 标题已是「本地规则整理」，说明不再重复引擎名
         content.addView(spaced(Design.caption(ctx, pal,
-                LocalOrganizer.ENGINE.name() + " · 在本机分析，不上传；结果只是建议，可改，确认后才保存，原文不动。"), 6));
+                "在本机分析，不上传；结果只是建议，可改，确认后才保存，原文不动。"), 6));
         if (source.trim().isEmpty()) {
             content.addView(spaced(Design.emptyState(ctx, pal, "这条记录还没有正文/转写，没什么可整理的。", "返回", act::onBack), 16));
             return;

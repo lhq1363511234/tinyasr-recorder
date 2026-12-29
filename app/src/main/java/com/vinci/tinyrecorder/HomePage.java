@@ -17,8 +17,8 @@ import java.util.Locale;
 
 /**
  * 「记得」首页（模块1，按设计调研返工）。
- * Day One 式分层：顶部青绿品牌带（问候+「记得」）+ 白色大圆角 sheet 承载内容，
- * 搜索条压在交界处。砍概览三格，换待提醒横条 + 今日回顾一条旧记忆。
+ * Day One 式分层：顶部青绿品牌带（问候+「记得」+搜索条）+ 白色大圆角 sheet 承载内容。
+ * 砍概览三格，换待提醒横条 + 今日回顾一条旧记忆。
  * 最近记忆为时间线行：左日期列、右标题+两行摘录+灰字元数据，细分割线，无卡片阴影。
  * 青绿为唯一强调色（录音按钮/选中态），其余灰阶。数据全部真实查询。
  */
@@ -53,28 +53,26 @@ public final class HomePage {
         root.setFillViewport(true);
         content = new LinearLayout(ctx);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setClipChildren(false); // 搜索条负边距探入品牌带不被裁切
-        root.setClipChildren(false);
         root.addView(content);
     }
 
     public void refresh() {
         content.removeAllViews();
-        content.addView(brandBand());
+        // 搜索条放在品牌带底部（白胶囊压青绿），不用负边距重叠——
+        // 负边距探入品牌带会被 sheet 顶边裁掉上半截（截图实测，clipChildren 关了也没用）。
+        LinearLayout band = brandBand();
+        View search = searchEntry();
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
+        slp.topMargin = Design.dp(ctx, Design.GAP_M);
+        search.setLayoutParams(slp);
+        band.addView(search);
+        content.addView(band);
         LinearLayout sheet = new LinearLayout(ctx);
         sheet.setOrientation(LinearLayout.VERTICAL);
         sheet.setBackground(Design.sheetBg(ctx, p));
-        sheet.setClipChildren(false);
         int pad = Design.dp(ctx, Design.PAGE_PAD);
-        sheet.setPadding(pad, 0, pad, Design.dp(ctx, Design.GAP_L));
-        // 搜索条压交界：负上边距探入品牌带
-        View search = searchEntry();
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
-        slp.topMargin = -Design.dp(ctx, 24);
-        search.setLayoutParams(slp);
-        sheet.addView(search);
+        sheet.setPadding(pad, Design.dp(ctx, Design.GAP_M), pad, Design.dp(ctx, Design.GAP_L));
         int idx = 0;
-        sheet.addView(spacer(Design.GAP_M));
         View rec = recordButton(); sheet.addView(rec); Design.cardIn(rec, idx++);
         View strip = reminderStrip();
         if (strip != null) { sheet.addView(spacer(Design.GAP_M)); sheet.addView(strip); Design.cardIn(strip, idx++); }
@@ -94,12 +92,12 @@ public final class HomePage {
         return v;
     }
 
-    private View brandBand() {
+    private LinearLayout brandBand() {
         LinearLayout box = new LinearLayout(ctx);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setBackgroundColor(p.band);
         int pad = Design.dp(ctx, Design.PAGE_PAD);
-        box.setPadding(pad, Design.dp(ctx, Design.GAP_L), pad, Design.dp(ctx, 40));
+        box.setPadding(pad, Design.dp(ctx, Design.GAP_L), pad, Design.dp(ctx, Design.GAP_L));
         Calendar now = Calendar.getInstance();
         int h = now.get(Calendar.HOUR_OF_DAY);
         String greet = h < 6 ? "夜深了" : h < 12 ? "早上好" : h < 14 ? "中午好" : h < 19 ? "下午好" : "晚上好";

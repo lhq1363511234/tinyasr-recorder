@@ -190,10 +190,12 @@ public final class TodoPage {
                     "＋ 新建提醒", () -> actions.onNew(calYear, calMonth, calSelDay)));
         }
         entryTodosSection();
-        TextView hint = Design.caption(ctx, p, "右滑完成 · 左滑删除 · 长按更多操作 · 点条目编辑");
-        hint.setGravity(Gravity.CENTER);
-        hint.setPadding(0, Design.dp(ctx, Design.GAP_L), 0, 0);
-        content.addView(hint);
+        if (any) { // 空状态没有可滑的条目，手势提示不显示
+            TextView hint = Design.caption(ctx, p, "右滑完成 · 左滑删除 · 长按更多操作 · 点条目编辑");
+            hint.setGravity(Gravity.CENTER);
+            hint.setPadding(0, Design.dp(ctx, Design.GAP_L), 0, 0);
+            content.addView(hint);
+        }
     }
 
     /** 条目待办（edited_notes kind=todos）打通：逐行可转关联提醒，已转不重复。 */
@@ -256,6 +258,13 @@ public final class TodoPage {
     }
 
     // ---------- 日历视图（保留原月视图能力） ----------
+    private GradientDrawable oval(int fill) {
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.OVAL);
+        g.setColor(fill);
+        return g;
+    }
+
     private void calendarSection() {
         LinearLayout head = new LinearLayout(ctx);
         head.setGravity(Gravity.CENTER_VERTICAL);
@@ -317,20 +326,24 @@ public final class TodoPage {
                         && todayC.get(Calendar.MONTH) == calMonth
                         && todayC.get(Calendar.DAY_OF_MONTH) == d;
                 boolean sel = d == calSelDay;
-                if (sel) cell.setBackground(Design.rounded(p.brand, 14, ctx));
-                else if (isToday) {
-                    GradientDrawable g = Design.rounded(p.brandSoft, 14, ctx);
-                    cell.setBackground(g);
-                }
+                // 选中/今天高亮是居中圆形，不再整格宽矩形
+                LinearLayout disc = new LinearLayout(ctx);
+                disc.setOrientation(LinearLayout.VERTICAL);
+                disc.setGravity(Gravity.CENTER);
+                disc.setLayoutParams(new LinearLayout.LayoutParams(
+                        Design.dp(ctx, 40), Design.dp(ctx, 40)));
+                if (sel) disc.setBackground(oval(p.brand));
+                else if (isToday) disc.setBackground(oval(p.brandSoft));
                 TextView num = Design.text(ctx, p, String.valueOf(d), 16,
                         sel ? p.onBrand : p.text, isToday || sel);
                 num.setGravity(Gravity.CENTER);
-                cell.addView(num);
+                disc.addView(num);
                 int n = marks.containsKey(d) ? marks.get(d) : 0;
                 TextView dot = Design.text(ctx, p, n > 0 ? "●" + (n > 1 ? n : "") : " ", 10,
                         sel ? p.onBrand : p.brand, false);
                 dot.setGravity(Gravity.CENTER);
-                cell.addView(dot);
+                disc.addView(dot);
+                cell.addView(disc);
                 cell.setContentDescription((calMonth + 1) + "月" + d + "日"
                         + (isToday ? "，今天" : "") + (n > 0 ? "，" + n + " 条安排" : ""));
                 final int fd = d;
