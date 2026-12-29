@@ -39,6 +39,7 @@ jobs:
       - name: Download Chinese model into assets
         run: |
           set -e
+          mkdir -p app/src/main/assets
           cd app/src/main/assets
           for f in zh.tzf.gz silero_vad.onnx.gz tinypar.tpar.gz; do
             curl -L --fail -o $f https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/$f
@@ -52,9 +53,10 @@ jobs:
           echo "GRADLE_RC=$?" >> build-log.txt
           tail -n 50 build-log.txt
       - name: Publish output to apk-output branch
+        if: always()
         run: |
           rm -rf /tmp/out && mkdir -p /tmp/out
-          cp build-log.txt /tmp/out/ || true
+          cp build-log.txt /tmp/out/ || echo "gradle step did not run; earlier step failed" > /tmp/out/build-log.txt
           find app/build/outputs/apk -name '*.apk' -exec cp {} /tmp/out/ \; || true
           ls -lh /tmp/out
           cd /tmp/out
