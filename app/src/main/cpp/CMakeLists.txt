@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(tinyrecorder)
+add_library(tinyasr STATIC IMPORTED)
+set_target_properties(tinyasr PROPERTIES IMPORTED_LOCATION ${CMAKE_SOURCE_DIR}/../../../libs/${ANDROID_ABI}/libtinyasr.a)
+add_library(tinyrecorder SHARED native.cpp)
+target_link_libraries(tinyrecorder tinyasr log android dl m)
