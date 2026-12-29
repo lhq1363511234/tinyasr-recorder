@@ -1,4 +1,14 @@
-# 离线录音 · 我的知识库
+# 记得 · 离线录音与个人记忆
+
+本地优先的个人记忆系统：录音/导入→离线转写→原始记录保存→整理与结构化→标签/分类→全文检索→回顾与提醒→经授权由 Muse/MCP 查询。原话不可改、数据归用户、断网可用。升级盘点与计划见 docs/（BASELINE / FILE_INVENTORY / FILE_CHANGE_MATRIX / NEW_FILES / MIGRATION_PLAN / TEST_PLAN）。
+
+## 记忆层 v2（本分支）
+
+- 数据库 schema v2：迁移前自动备份到 files/backups/，只增表不删数据，事务迁移可回滚
+- 原始转写冻结在 transcripts 表（触发器防改防删），整理稿/摘要走 edited_notes 独立版本
+- 标签多对多、音频资产索引、MCP 操作审计日志
+- 搜索升级 FTS5 全文（trigram 中文子串，1–2 字回退子串匹配）
+- 导出 JSON 带 schema_version，导入兼容旧格式
 
 安卓录音转文字 + 个人知识库 App，代替系统录音软件。
 
@@ -13,7 +23,7 @@
 
 技术：原生 Java + JNI 调用 TinyASR Rust 静态库（arm64-v8a），GitHub Actions 云端构建。
 
-来源与许可证：TinyASR https://github.com/dkaraush/tinyasr ，模型 https://huggingface.co/TelegramMessenger/TinyASR （仓库标注 Apache-2.0，HuggingFace 模型卡标注 GPL-3.0+；本 App 为个人自用，保留来源注明）。Silero VAD 为 MIT。
+来源与许可证：TinyASR https://github.com/dkaraush/tinyasr 与模型 https://huggingface.co/TelegramMessenger/TinyASR 均为 Apache-2.0（2026-12-30 核查上游 LICENSE 原文；此前此处误写模型为 GPL-3.0+，已更正）。Silero VAD 为 MIT。保留来源与许可证声明，注明修改。
 
 ## 分类管理
 
