@@ -43,6 +43,7 @@ public class MainActivity extends Activity {
             for (String n : new String[]{"日记","学习","工作","想法"}) ensureCategory(n);
         cc.close();
         Reminders.ensureTable(db); // 提醒/日程表，原地升级不清旧数据
+        MemoryDb.migrate(this, db); // 「记得」v2：迁移前备份、只增不改、原始稿冻结、FTS5 索引
         Reminders.ensureChannel(this);
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
@@ -294,9 +295,16 @@ public class MainActivity extends Activity {
         StringBuilder sql = new StringBuilder("SELECT id,title,tags,created,body,IFNULL(category_id,0) FROM entries WHERE 1=1");
         List<String> args = new ArrayList<>();
         if (kbFilterCat >= 0) { sql.append(" AND IFNULL(category_id,0)=?"); args.add(String.valueOf(kbFilterCat)); }
-        if (!q.isEmpty()) { String like = "%" + q + "%";
-            sql.append(" AND (title LIKE ? OR body LIKE ? OR tags LIKE ?)");
-            args.add(like); args.add(like); args.add(like); }
+        if (!q.isEmpty()) {
+            List<Long> ftsIds = MemoryDb.searchIds(db, q); // FTS5 全文；null=回退子串
+            if (ftsIds != null) {
+                if (ftsIds.isEmpty()) sql.append(" AND 1=0");
+                else { sql.append(" AND id IN (");
+                    for (int i = 0; i < ftsIds.size(); i++) { if (i > 0) sql.append(","); sql.append("?"); args.add(String.valueOf(ftsIds.get(i))); }
+                    sql.append(")"); }
+            } else { String like = "%" + q + "%";
+                sql.append(" AND (title LIKE ? OR body LIKE ? OR tags LIKE ?)");
+                args.add(like); args.add(like); args.add(like); } }
         sql.append(" ORDER BY updated DESC");
         Cursor c = db.rawQuery(sql.toString(), args.toArray(new String[0]));
         SimpleDateFormat df = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
@@ -374,7 +382,11 @@ public class MainActivity extends Activity {
                   .append("\n- 标签: ").append(c.getString(2)).append("\n\n").append(c.getString(1)).append("\n\n---\n\n"); }
             c.close();
             File dir = new File(getExternalFilesDir(null), "export"); dir.mkdirs();
-            writeFile(new File(dir,"knowledge.json"), arr.toString(2));
+            JSONObject exportRoot = new JSONObject();
+            exportRoot.put("schema_version", MemoryDb.SCHEMA_VERSION);
+            exportRoot.put("exported_at", System.currentTimeMillis());
+            exportRoot.put("entries", arr);
+            writeFile(new File(dir,"knowledge.json"), exportRoot.toString(2));
             File mdFile = new File(dir,"knowledge.md"); writeFile(mdFile, md.toString());
             toast("已导出 " + arr.length() + " 条，可在分享面板选 Muse 或邮件");
             shareFile(mdFile, "text/markdown", "导出知识库（可选 Muse / 邮件）");
@@ -386,7 +398,10 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             try (InputStream in = getContentResolver().openInputStream(data.getData())) {
                 String s = new String(readAll(in), "UTF-8"); int count = 0;
-                if (s.trim().startsWith("[")) { JSONArray arr = new JSONArray(s);
+                if (s.trim().startsWith("[") || s.trim().startsWith("{")) {
+                    JSONArray arr = s.trim().startsWith("[") ? new JSONArray(s)
+                            : new JSONObject(s).optJSONArray("entries");
+                    if (arr == null) arr = new JSONArray();
                     for (int i=0;i<arr.length();i++){ JSONObject o=arr.getJSONObject(i); ContentValues cv=new ContentValues();
                         long now=System.currentTimeMillis();
                         cv.put("title",o.optString("title","无题")); cv.put("body",o.optString("body",""));
@@ -953,9 +968,11 @@ public class MainActivity extends Activity {
                 if (args == null) args = new JSONObject();
                 try {
                     Object out = callTool(name, args);
+                    MemoryDb.audit(db, "mcp", name, "", "ok");
                     JSONObject content = new JSONObject().put("type","text").put("text", out.toString());
                     resp.put("result", new JSONObject().put("content", new JSONArray().put(content)).put("isError", false));
                 } catch (Exception e) {
+                    MemoryDb.audit(db, "mcp", name, "", "error");
                     JSONObject content = new JSONObject().put("type","text").put("text", "错误: " + e.getMessage());
                     resp.put("result", new JSONObject().put("content", new JSONArray().put(content)).put("isError", true));
                 }
