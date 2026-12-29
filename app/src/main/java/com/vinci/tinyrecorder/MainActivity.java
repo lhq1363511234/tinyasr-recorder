@@ -17,7 +17,9 @@ public class MainActivity extends Activity {
     AudioRecord recorder; Thread recThread; volatile boolean recording, paused;
     ByteArrayOutputStream pcmBuf; long recStartMs, pausedAccum, pauseStart; Handler ui = new Handler(Looper.getMainLooper());
     TextView timerTv, levelTv, statusTv; Button recBtn, pauseBtn;
-    LinearLayout pageRec, pageKb; ListView recList, kbList; EditText searchEt;
+    LinearLayout pageRec, pageKb, pageCal; ListView recList, kbList; EditText searchEt;
+    LinearLayout calGrid, calDayList, remListBox; TextView calTitleTv, calDayTv;
+    int calYear, calMonth, calSelDay; boolean showAllReminders;
     ArrayAdapter<String> recAdapter, kbAdapter; List<File> recFiles = new ArrayList<>();
     List<Long> kbIds = new ArrayList<>(); MediaPlayer player; String playingPath;
     java.net.ServerSocket mcpServer; volatile boolean mcpRunning; static final int MCP_PORT = 8765;
@@ -40,9 +42,18 @@ public class MainActivity extends Activity {
         if (cc.moveToFirst() && cc.getLong(0) == 0)
             for (String n : new String[]{"日记","学习","工作","想法"}) ensureCategory(n);
         cc.close();
+        Reminders.ensureTable(db); // 提醒/日程表，原地升级不清旧数据
+        Reminders.ensureChannel(this);
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2);
         buildUi(); refreshRecs(); refreshKb("");
+        new Thread(() -> { Reminders.rescheduleAll(this); }).start(); // 恢复未触发提醒
+        if ("calendar".equals(getIntent().getStringExtra("open_tab"))) showPage(2);
+        long openEntry = getIntent().getLongExtra("open_entry", 0);
+        if (openEntry > 0) showEntry(openEntry);
         new Thread(this::extractModels).start();
     }
 
@@ -50,8 +61,10 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
         LinearLayout tabs = new LinearLayout(this);
         Button t1 = new Button(this); t1.setText("录音"); Button t2 = new Button(this); t2.setText("知识库");
+        Button t3 = new Button(this); t3.setText("日历/提醒");
         t1.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1)); t2.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
-        tabs.addView(t1); tabs.addView(t2); root.addView(tabs);
+        t3.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        tabs.addView(t1); tabs.addView(t2); tabs.addView(t3); root.addView(tabs);
         FrameLayout frame = new FrameLayout(this);
         frame.setLayoutParams(new LinearLayout.LayoutParams(-1, 0, 1)); root.addView(frame);
         // --- recording page ---
@@ -88,8 +101,45 @@ public class MainActivity extends Activity {
         catBtn.setOnClickListener(v -> manageCategories());
         mcpBtn.setOnClickListener(v -> mcpDialog());
         pageKb.setVisibility(View.GONE); frame.addView(pageKb);
-        t1.setOnClickListener(v -> { pageRec.setVisibility(View.VISIBLE); pageKb.setVisibility(View.GONE); });
-        t2.setOnClickListener(v -> { pageRec.setVisibility(View.GONE); pageKb.setVisibility(View.VISIBLE); refreshKb(searchEt.getText().toString().trim()); });
+        // --- 日历/提醒页：上月视图，下当天列表（可切全部待提醒） ---
+        Calendar nowCal = Calendar.getInstance();
+        calYear = nowCal.get(Calendar.YEAR); calMonth = nowCal.get(Calendar.MONTH);
+        calSelDay = nowCal.get(Calendar.DAY_OF_MONTH);
+        ScrollView calScroll = new ScrollView(this);
+        pageCal = new LinearLayout(this); pageCal.setOrientation(LinearLayout.VERTICAL);
+        pageCal.setPadding(30,30,30,30);
+        LinearLayout calHead = new LinearLayout(this); calHead.setGravity(Gravity.CENTER);
+        Button prevBtn = new Button(this); prevBtn.setText("◀");
+        calTitleTv = new TextView(this); calTitleTv.setTextSize(20); calTitleTv.setGravity(Gravity.CENTER);
+        calTitleTv.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
+        Button nextBtn = new Button(this); nextBtn.setText("▶");
+        Button todayBtn = new Button(this); todayBtn.setText("今天");
+        calHead.addView(prevBtn); calHead.addView(calTitleTv); calHead.addView(nextBtn); calHead.addView(todayBtn);
+        calGrid = new LinearLayout(this); calGrid.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout calBtns = new LinearLayout(this);
+        Button newRemBtn = new Button(this); newRemBtn.setText("＋ 新建提醒/日程");
+        newRemBtn.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
+        Button allRemBtn = new Button(this); allRemBtn.setText("全部待提醒");
+        allRemBtn.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
+        calBtns.addView(newRemBtn); calBtns.addView(allRemBtn);
+        calDayTv = new TextView(this); calDayTv.setTextSize(17); calDayTv.setPadding(0,20,0,10);
+        calDayList = new LinearLayout(this); calDayList.setOrientation(LinearLayout.VERTICAL);
+        remListBox = new LinearLayout(this); remListBox.setOrientation(LinearLayout.VERTICAL);
+        pageCal.addView(calHead); pageCal.addView(calGrid); pageCal.addView(calBtns);
+        pageCal.addView(calDayTv); pageCal.addView(calDayList); pageCal.addView(remListBox);
+        calScroll.addView(pageCal); calScroll.setVisibility(View.GONE); frame.addView(calScroll);
+        pageCal.setTag(calScroll);
+        prevBtn.setOnClickListener(v -> { if (--calMonth < 0) { calMonth = 11; calYear--; } refreshCalendar(); });
+        nextBtn.setOnClickListener(v -> { if (++calMonth > 11) { calMonth = 0; calYear++; } refreshCalendar(); });
+        todayBtn.setOnClickListener(v -> { Calendar c = Calendar.getInstance();
+            calYear = c.get(Calendar.YEAR); calMonth = c.get(Calendar.MONTH);
+            calSelDay = c.get(Calendar.DAY_OF_MONTH); showAllReminders = false; refreshCalendar(); });
+        newRemBtn.setOnClickListener(v -> editReminder(-1, 0, null));
+        allRemBtn.setOnClickListener(v -> { showAllReminders = !showAllReminders;
+            allRemBtn.setText(showAllReminders ? "看当天" : "全部待提醒"); refreshCalendar(); });
+        t1.setOnClickListener(v -> showPage(0));
+        t2.setOnClickListener(v -> showPage(1));
+        t3.setOnClickListener(v -> showPage(2));
         recBtn.setOnClickListener(v -> { if (!recording) startRec(); else stopRec(); });
         pauseBtn.setOnClickListener(v -> togglePause());
         addBtn.setOnClickListener(v -> editEntry(-1));
@@ -272,7 +322,8 @@ public class MainActivity extends Activity {
         Button mailBtn = new Button(this); mailBtn.setText("发邮件给 Muse");
         mailBtn.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
         museBtns.addView(sendBtn); museBtns.addView(mailBtn);
-        box.addView(sv); box.addView(museBtns);
+        Button remBtn = new Button(this); remBtn.setText("⏰ 给这条设提醒");
+        box.addView(sv); box.addView(museBtns); box.addView(remBtn);
         AlertDialog dlg = new AlertDialog.Builder(this).setTitle(title + "  [" + categoryName(catId) + " · " + tags + "]").setView(box)
             .setPositiveButton("复制", (d,w) -> { android.content.ClipboardManager cm=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
                 cm.setPrimaryClip(ClipData.newPlainText("kb", body)); toast("已复制"); })
@@ -280,6 +331,7 @@ public class MainActivity extends Activity {
             .setNegativeButton("关闭", null).create();
         sendBtn.setOnClickListener(v -> { dlg.dismiss(); shareToMuse(title, created, body); });
         mailBtn.setOnClickListener(v -> { dlg.dismiss(); emailToMuse(title, created, body); });
+        remBtn.setOnClickListener(v -> { dlg.dismiss(); editReminder(-1, id, title); });
         dlg.show();
     }
     void editEntry(long id) {
@@ -480,6 +532,238 @@ public class MainActivity extends Activity {
             }).show();
     }
     void refreshAll() { refreshRecs(); refreshKb(searchEt == null ? "" : searchEt.getText().toString().trim()); }
+
+    // ---------- 日历 / 提醒（全部在本软件内，不连别的） ----------
+    void showPage(int p) {
+        pageRec.setVisibility(p == 0 ? View.VISIBLE : View.GONE);
+        pageKb.setVisibility(p == 1 ? View.VISIBLE : View.GONE);
+        ((View) pageCal.getTag()).setVisibility(p == 2 ? View.VISIBLE : View.GONE);
+        if (p == 1) refreshKb(searchEt.getText().toString().trim());
+        if (p == 2) refreshCalendar();
+    }
+    long dayStart(int y, int m, int d) {
+        Calendar c = Calendar.getInstance(); c.clear(); c.set(y, m, d); return c.getTimeInMillis();
+    }
+    void refreshCalendar() {
+        if (calGrid == null) return;
+        calTitleTv.setText(calYear + " 年 " + (calMonth + 1) + " 月");
+        // 本月每天的提醒/日程数（未完成；重复提醒按其下一次触发日计）
+        Map<Integer,Integer> marks = new HashMap<>();
+        long mStart = dayStart(calYear, calMonth, 1);
+        long mEnd = calMonth == 11 ? dayStart(calYear + 1, 0, 1) : dayStart(calYear, calMonth + 1, 1);
+        Cursor mc = db.rawQuery("SELECT trigger_at FROM reminders WHERE done=0 AND trigger_at>=? AND trigger_at<?",
+                new String[]{String.valueOf(mStart), String.valueOf(mEnd)});
+        while (mc.moveToNext()) { Calendar c = Calendar.getInstance();
+            c.setTimeInMillis(mc.getLong(0));
+            int d = c.get(Calendar.DAY_OF_MONTH);
+            marks.put(d, marks.containsKey(d) ? marks.get(d) + 1 : 1); }
+        mc.close();
+        calGrid.removeAllViews();
+        LinearLayout weekHead = new LinearLayout(this);
+        for (String w : new String[]{"日","一","二","三","四","五","六"}) {
+            TextView tv = new TextView(this); tv.setText(w); tv.setGravity(Gravity.CENTER);
+            tv.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1)); weekHead.addView(tv); }
+        calGrid.addView(weekHead);
+        Calendar first = Calendar.getInstance(); first.clear(); first.set(calYear, calMonth, 1);
+        int lead = first.get(Calendar.DAY_OF_WEEK) - 1;
+        int days = first.getActualMaximum(Calendar.DAY_OF_MONTH);
+        Calendar today = Calendar.getInstance();
+        LinearLayout row = null;
+        for (int i = 0; i < lead + days; i++) {
+            if (i % 7 == 0) { row = new LinearLayout(this); calGrid.addView(row); }
+            Button cell = new Button(this);
+            cell.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
+            cell.setPadding(0, 12, 0, 12);
+            if (i < lead) { cell.setText(""); cell.setEnabled(false); }
+            else {
+                int d = i - lead + 1;
+                boolean isToday = today.get(Calendar.YEAR) == calYear
+                        && today.get(Calendar.MONTH) == calMonth && today.get(Calendar.DAY_OF_MONTH) == d;
+                int n = marks.containsKey(d) ? marks.get(d) : 0;
+                cell.setText(d + (n > 0 ? "\n●" + n : "") + (isToday ? "\n今" : ""));
+                if (d == calSelDay) cell.setBackgroundColor(Color.rgb(187,222,251));
+                final int fd = d;
+                cell.setOnClickListener(v -> { calSelDay = fd; showAllReminders = false; refreshCalendar(); });
+            }
+            row.addView(cell);
+        }
+        // 列表区：当天 或 全部待提醒（含已完成区在全部模式底部）
+        calDayList.removeAllViews(); remListBox.removeAllViews();
+        if (showAllReminders) {
+            calDayTv.setText("全部待提醒");
+            fillReminderRows(calDayList,
+                    "SELECT id,title,note,trigger_at,repeat_type,remind,done,entry_id FROM reminders"
+                    + " WHERE done=0 ORDER BY trigger_at", null, true);
+            TextView doneTv = new TextView(this); doneTv.setText("已完成"); doneTv.setTextSize(17);
+            doneTv.setPadding(0,20,0,10); remListBox.addView(doneTv);
+            fillReminderRows(remListBox,
+                    "SELECT id,title,note,trigger_at,repeat_type,remind,done,entry_id FROM reminders"
+                    + " WHERE done=1 ORDER BY trigger_at DESC LIMIT 50", null, true);
+        } else {
+            long ds = dayStart(calYear, calMonth, calSelDay), de = ds + 86400000L;
+            calDayTv.setText(calYear + "-" + (calMonth+1) + "-" + calSelDay + " 的提醒/日程（点条目操作）");
+            int n = fillReminderRows(calDayList,
+                    "SELECT id,title,note,trigger_at,repeat_type,remind,done,entry_id FROM reminders"
+                    + " WHERE trigger_at>=? AND trigger_at<? ORDER BY trigger_at",
+                    new String[]{String.valueOf(ds), String.valueOf(de)}, false);
+            if (n == 0) { TextView tv = new TextView(this);
+                tv.setText("这天没有安排，点「＋ 新建提醒/日程」加一个"); calDayList.addView(tv); }
+        }
+    }
+    int fillReminderRows(LinearLayout box, String sql, String[] args, boolean showDate) {
+        Cursor c = db.rawQuery(sql, args); int count = 0;
+        SimpleDateFormat tf = new SimpleDateFormat(showDate ? "MM-dd HH:mm" : "HH:mm", Locale.US);
+        while (c.moveToNext()) {
+            count++;
+            final long id = c.getLong(0); String title = c.getString(1), note = c.getString(2);
+            long t = c.getLong(3); int rep = c.getInt(4);
+            boolean remind = c.getInt(5) == 1, done = c.getInt(6) == 1; long entryId = c.getLong(7);
+            Button rowBtn = new Button(this); rowBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            rowBtn.setText((done ? "✓ " : remind ? "⏰ " : "📌 ") + tf.format(new Date(t)) + "  " + title
+                    + (rep != 0 ? "（" + Reminders.repeatName(rep) + "）" : "")
+                    + (entryId > 0 ? "  [关联条目]" : "")
+                    + (note == null || note.isEmpty() ? "" : "\n" + note));
+            rowBtn.setOnClickListener(v -> reminderMenu(id));
+            box.addView(rowBtn);
+        }
+        c.close(); return count;
+    }
+    void reminderMenu(long id) {
+        Cursor c = db.rawQuery("SELECT title,done,entry_id FROM reminders WHERE id=?",
+                new String[]{String.valueOf(id)});
+        if (!c.moveToFirst()) { c.close(); return; }
+        String title = c.getString(0); boolean done = c.getInt(1) == 1; long entryId = c.getLong(2); c.close();
+        List<String> items = new ArrayList<>(Arrays.asList("编辑",
+                done ? "恢复为待提醒" : "标记完成", "延后10分钟"));
+        if (entryId > 0) items.add("看关联条目");
+        items.add("删除");
+        new AlertDialog.Builder(this).setTitle(title)
+            .setItems(items.toArray(new String[0]), (d,w) -> {
+                String pick = items.get(w);
+                if (pick.equals("编辑")) editReminder(id, 0, null);
+                else if (pick.equals("标记完成") || pick.equals("恢复为待提醒")) {
+                    ContentValues cv = new ContentValues();
+                    cv.put("done", done ? 0 : 1); cv.put("updated", System.currentTimeMillis());
+                    db.update("reminders", cv, "id=?", new String[]{String.valueOf(id)});
+                    if (!done) Reminders.cancel(this, id); else rescheduleOne(id);
+                    refreshCalendar();
+                } else if (pick.equals("延后10分钟")) {
+                    long t = System.currentTimeMillis() + 10 * 60000L;
+                    ContentValues cv = new ContentValues();
+                    cv.put("trigger_at", t); cv.put("done", 0); cv.put("remind", 1);
+                    cv.put("updated", System.currentTimeMillis());
+                    db.update("reminders", cv, "id=?", new String[]{String.valueOf(id)});
+                    Reminders.cancel(this, id); Reminders.schedule(this, id, t, true, false);
+                    toast("已延后到 " + Reminders.fmt(t)); refreshCalendar();
+                } else if (pick.equals("看关联条目")) showEntry(entryId);
+                else new AlertDialog.Builder(this).setMessage("删除这条提醒/日程？")
+                    .setPositiveButton("删除", (x,y) -> { Reminders.cancel(this, id);
+                        db.delete("reminders","id=?",new String[]{String.valueOf(id)}); refreshCalendar(); })
+                    .setNegativeButton("取消", null).show();
+            }).show();
+    }
+    void rescheduleOne(long id) {
+        Cursor c = db.rawQuery("SELECT trigger_at,repeat_type,remind,done FROM reminders WHERE id=?",
+                new String[]{String.valueOf(id)});
+        if (c.moveToFirst()) {
+            long t = Reminders.nextTrigger(c.getLong(0), c.getInt(1));
+            if (t != c.getLong(0)) { ContentValues cv = new ContentValues(); cv.put("trigger_at", t);
+                db.update("reminders", cv, "id=?", new String[]{String.valueOf(id)}); }
+            Reminders.schedule(this, id, t, c.getInt(2) == 1, c.getInt(3) == 1);
+        }
+        c.close();
+    }
+    void maybeExactAlarmPrompt() {
+        if (Build.VERSION.SDK_INT >= 31 && !Reminders.canExact(this))
+            new AlertDialog.Builder(this).setTitle("精确闹钟权限未开")
+                .setMessage("没开精确闹钟，提醒可能延迟几分钟。去系统设置开启「闹钟和提醒」后，到点准时响。")
+                .setPositiveButton("去开启", (d,w) -> {
+                    try { startActivity(new Intent("android.settings.REQUEST_SCHEDULE_EXACT_ALARM",
+                            Uri.parse("package:" + getPackageName()))); }
+                    catch (Exception e) { toast("请在系统设置里手动开启"); } })
+                .setNegativeButton("先这样（非精确兜底）", null).show();
+    }
+    /** 新建/编辑提醒或日程；presetEntry>0 时预关联条目，presetTitle 预填标题 */
+    void editReminder(long id, long presetEntry, String presetTitle) {
+        LinearLayout form = new LinearLayout(this); form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(40,20,40,20);
+        EditText titleEt = new EditText(this); titleEt.setHint("标题，如：给茶农打电话");
+        EditText noteEt = new EditText(this); noteEt.setHint("备注（可空）"); noteEt.setMinLines(2);
+        final Calendar when = Calendar.getInstance();
+        when.set(Calendar.SECOND, 0); when.set(Calendar.MILLISECOND, 0);
+        if (id < 0) { // 默认选中日历当前日 + 下一整点
+            when.set(calYear, calMonth, calSelDay);
+            Calendar n = Calendar.getInstance();
+            if (when.get(Calendar.DAY_OF_YEAR) == n.get(Calendar.DAY_OF_YEAR)
+                    && when.get(Calendar.YEAR) == n.get(Calendar.YEAR))
+                when.set(Calendar.HOUR_OF_DAY, Math.min(23, n.get(Calendar.HOUR_OF_DAY) + 1));
+            else when.set(Calendar.HOUR_OF_DAY, 9);
+            when.set(Calendar.MINUTE, 0);
+        }
+        final int[] repeat = {0}; final long[] linkEntry = {presetEntry};
+        CheckBox remindCb = new CheckBox(this); remindCb.setText("到点提醒（关掉=只记事的日程，不响铃）");
+        remindCb.setChecked(true);
+        if (presetTitle != null) titleEt.setText(presetTitle);
+        if (id >= 0) { Cursor c = db.rawQuery(
+                "SELECT title,note,trigger_at,repeat_type,remind,entry_id FROM reminders WHERE id=?",
+                new String[]{String.valueOf(id)});
+            if (c.moveToFirst()) { titleEt.setText(c.getString(0)); noteEt.setText(c.getString(1));
+                when.setTimeInMillis(c.getLong(2)); repeat[0] = c.getInt(3);
+                remindCb.setChecked(c.getInt(4) == 1); linkEntry[0] = c.getLong(5); } c.close(); }
+        Button dateBtn = new Button(this), timeBtn = new Button(this);
+        Runnable updBtns = () -> { dateBtn.setText("日期：" + new SimpleDateFormat("yyyy-MM-dd E", Locale.CHINA).format(when.getTime()));
+            timeBtn.setText("时间：" + new SimpleDateFormat("HH:mm", Locale.US).format(when.getTime())); };
+        updBtns.run();
+        dateBtn.setOnClickListener(v -> new DatePickerDialog(this, (p,y,m,d) -> {
+            when.set(y,m,d); updBtns.run(); },
+            when.get(Calendar.YEAR), when.get(Calendar.MONTH), when.get(Calendar.DAY_OF_MONTH)).show());
+        timeBtn.setOnClickListener(v -> new TimePickerDialog(this, (p,h,mi) -> {
+            when.set(Calendar.HOUR_OF_DAY,h); when.set(Calendar.MINUTE,mi); updBtns.run(); },
+            when.get(Calendar.HOUR_OF_DAY), when.get(Calendar.MINUTE), true).show());
+        Spinner repeatSp = new Spinner(this);
+        repeatSp.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"不重复","每天","每周"}));
+        repeatSp.setSelection(repeat[0]);
+        // 关联知识库条目（可选）
+        List<Long> entryIds = new ArrayList<>(); List<String> entryNames = new ArrayList<>();
+        entryIds.add(0L); entryNames.add("不关联条目");
+        Cursor ec = db.rawQuery("SELECT id,title FROM entries ORDER BY updated DESC LIMIT 100", null);
+        while (ec.moveToNext()) { entryIds.add(ec.getLong(0)); entryNames.add(ec.getString(1)); }
+        ec.close();
+        Spinner entrySp = new Spinner(this);
+        entrySp.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, entryNames));
+        int sel = entryIds.indexOf(linkEntry[0]); if (sel >= 0) entrySp.setSelection(sel);
+        form.addView(titleEt); form.addView(noteEt); form.addView(dateBtn); form.addView(timeBtn);
+        TextView repTv = new TextView(this); repTv.setText("重复："); form.addView(repTv); form.addView(repeatSp);
+        form.addView(remindCb);
+        TextView linkTv = new TextView(this); linkTv.setText("关联知识库条目："); form.addView(linkTv); form.addView(entrySp);
+        ScrollView sv = new ScrollView(this); sv.addView(form);
+        new AlertDialog.Builder(this).setTitle(id >= 0 ? "编辑提醒/日程" : "新建提醒/日程").setView(sv)
+            .setPositiveButton("保存", (d,w) -> {
+                String title = titleEt.getText().toString().trim();
+                if (title.isEmpty()) { toast("标题不能为空"); return; }
+                long t = when.getTimeInMillis(); boolean remind = remindCb.isChecked();
+                int rep = repeatSp.getSelectedItemPosition();
+                if (remind && rep != 0) t = Reminders.nextTrigger(t, rep);
+                ContentValues cv = new ContentValues(); long now = System.currentTimeMillis();
+                cv.put("title", title); cv.put("note", noteEt.getText().toString().trim());
+                cv.put("trigger_at", t); cv.put("repeat_type", rep);
+                cv.put("remind", remind ? 1 : 0); cv.put("done", 0);
+                cv.put("entry_id", entryIds.get(entrySp.getSelectedItemPosition()));
+                cv.put("updated", now);
+                long rid = id;
+                if (id >= 0) db.update("reminders", cv, "id=?", new String[]{String.valueOf(id)});
+                else { cv.put("created", now); rid = db.insert("reminders", null, cv); }
+                Reminders.schedule(this, rid, t, remind, false);
+                if (remind && t <= now) toast("时间已过去，不会响铃（可在列表里改时间）");
+                else toast(remind ? "已设提醒：" + Reminders.fmt(t) : "已记为日程：" + Reminders.fmt(t));
+                if (remind) maybeExactAlarmPrompt();
+                Calendar c = Calendar.getInstance(); c.setTimeInMillis(t);
+                calYear = c.get(Calendar.YEAR); calMonth = c.get(Calendar.MONTH);
+                calSelDay = c.get(Calendar.DAY_OF_MONTH); showAllReminders = false;
+                refreshCalendar();
+            }).setNegativeButton("取消", null).show();
+    }
 
     // ---------- helpers ----------
     byte[] readAll(InputStream in) throws IOException { ByteArrayOutputStream o=new ByteArrayOutputStream();
@@ -702,6 +986,11 @@ public class MainActivity extends Activity {
         t.put(toolDef("add_entry","新增知识库条目，分类不存在会自动创建",new String[][]{{"title","string","标题"},{"body","string","正文"},{"tags","string","可选，标签空格分隔"},{"category","string","可选，分类名"}},new String[]{"title","body"}));
         t.put(toolDef("set_entry_category","把条目归到某分类（不存在自动创建，未分类=移出）",new String[][]{{"id","integer","条目 id"},{"category","string","分类名"}},new String[]{"id","category"}));
         t.put(toolDef("set_recording_category","把录音文件归到某分类，已入库转写同步改分类",new String[][]{{"filename","string","录音文件名，如 20261230-020000.wav"},{"category","string","分类名"}},new String[]{"filename","category"}));
+        t.put(toolDef("list_reminders","列提醒/日程（默认只列待触发，含重复/关联条目）",new String[][]{{"include_done","boolean","可选，true=含已完成"}},new String[]{}));
+        t.put(toolDef("add_reminder","在 App 内设提醒/日程，到点手机响铃通知。时间用 time 字符串 yyyy-MM-dd HH:mm（手机本地时区）或 trigger_at 毫秒",new String[][]{{"title","string","标题"},{"time","string","yyyy-MM-dd HH:mm"},{"trigger_at","integer","可选，毫秒时间戳，与 time 二选一"},{"note","string","可选，备注"},{"repeat","string","可选：none/daily/weekly 或 不重复/每天/每周"},{"remind","boolean","可选，默认 true；false=只记事日程不响铃"},{"entry_id","integer","可选，关联知识库条目 id"}},new String[]{"title"}));
+        t.put(toolDef("complete_reminder","标记提醒完成并取消闹钟",new String[][]{{"id","integer","提醒 id"}},new String[]{"id"}));
+        t.put(toolDef("delete_reminder","删除提醒/日程并取消闹钟",new String[][]{{"id","integer","提醒 id"}},new String[]{"id"}));
+        t.put(toolDef("list_events","按日期范围查日程/提醒，from/to 用 yyyy-MM-dd 或毫秒",new String[][]{{"from","string","起始日期 yyyy-MM-dd"},{"to","string","结束日期 yyyy-MM-dd（含当天）"}},new String[]{"from","to"}));
         return t;
     }
     Object callTool(String name, JSONObject a) throws Exception {
@@ -759,6 +1048,43 @@ public class MainActivity extends Activity {
                 setRecCategory(f.getAbsolutePath(), cat);
                 ui.post(() -> refreshAll());
                 return new JSONObject().put("filename", f.getName()).put("category", categoryName(cat)); }
+            case "list_reminders": return toolListReminders(a.optBoolean("include_done", false), 0, Long.MAX_VALUE);
+            case "add_reminder": {
+                long t = parseTimeArg(a);
+                if (t <= 0) throw new Exception("需要 time(yyyy-MM-dd HH:mm) 或 trigger_at(毫秒)");
+                String repS = a.optString("repeat", "none");
+                int rep = (repS.equals("daily") || repS.equals("每天")) ? Reminders.REPEAT_DAILY
+                        : (repS.equals("weekly") || repS.equals("每周")) ? Reminders.REPEAT_WEEKLY : Reminders.REPEAT_NONE;
+                boolean remind = a.optBoolean("remind", true);
+                if (remind && rep != 0) t = Reminders.nextTrigger(t, rep);
+                long now = System.currentTimeMillis(); ContentValues cv = new ContentValues();
+                cv.put("title", a.getString("title")); cv.put("note", a.optString("note",""));
+                cv.put("trigger_at", t); cv.put("repeat_type", rep);
+                cv.put("remind", remind ? 1 : 0); cv.put("done", 0);
+                cv.put("entry_id", a.optLong("entry_id", 0));
+                cv.put("created", now); cv.put("updated", now);
+                long rid = db.insert("reminders", null, cv);
+                Reminders.schedule(this, rid, t, remind, false);
+                ui.post(() -> refreshCalendar());
+                return reminderJson(rid).put("exact_alarm", Reminders.canExact(this)); }
+            case "complete_reminder": {
+                ContentValues cv = new ContentValues();
+                cv.put("done", 1); cv.put("updated", System.currentTimeMillis());
+                int rows = db.update("reminders", cv, "id=?", new String[]{String.valueOf(a.getLong("id"))});
+                if (rows == 0) throw new Exception("提醒不存在");
+                Reminders.cancel(this, a.getLong("id"));
+                ui.post(() -> refreshCalendar());
+                return reminderJson(a.getLong("id")); }
+            case "delete_reminder": {
+                Reminders.cancel(this, a.getLong("id"));
+                int rows = db.delete("reminders", "id=?", new String[]{String.valueOf(a.getLong("id"))});
+                if (rows == 0) throw new Exception("提醒不存在");
+                ui.post(() -> refreshCalendar());
+                return new JSONObject().put("deleted", a.getLong("id")); }
+            case "list_events": {
+                long from = parseDayArg(a.getString("from")), to = parseDayArg(a.getString("to"));
+                if (from < 0 || to < 0) throw new Exception("from/to 需 yyyy-MM-dd");
+                return toolListReminders(true, from, to + 86400000L); }
             default: throw new Exception("未知工具: " + name);
         }
     }
@@ -815,6 +1141,42 @@ public class MainActivity extends Activity {
                 new String[]{like,like,like,String.valueOf(limit)});
         JSONArray arr = new JSONArray();
         while (c.moveToNext()) arr.put(entryJson(c, false));
+        c.close(); return arr;
+    }
+    // ---------- MCP 提醒工具辅助 ----------
+    long parseTimeArg(JSONObject a) {
+        if (a.has("trigger_at") && a.optLong("trigger_at", 0) > 0) return a.optLong("trigger_at");
+        String s = a.optString("time", "").trim();
+        for (String pat : new String[]{"yyyy-MM-dd HH:mm", "yyyy-MM-dd HH:mm:ss", "yyyy/MM/dd HH:mm"})
+            try { return new SimpleDateFormat(pat, Locale.US).parse(s).getTime(); }
+            catch (Exception ignored) {}
+        return -1;
+    }
+    long parseDayArg(String s) {
+        try { return new SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(s.trim()).getTime(); }
+        catch (Exception e) { return -1; }
+    }
+    JSONObject reminderJson(long id) throws Exception {
+        Cursor c = db.rawQuery("SELECT id,title,note,trigger_at,repeat_type,remind,done,entry_id"
+                + " FROM reminders WHERE id=?", new String[]{String.valueOf(id)});
+        if (!c.moveToFirst()) { c.close(); throw new Exception("提醒不存在"); }
+        JSONObject o = reminderRowJson(c); c.close(); return o;
+    }
+    JSONObject reminderRowJson(Cursor c) throws Exception {
+        return new JSONObject().put("id", c.getLong(0)).put("title", c.getString(1))
+                .put("note", c.getString(2)).put("trigger_at", c.getLong(3))
+                .put("time", Reminders.fmt(c.getLong(3)))
+                .put("repeat", Reminders.repeatName(c.getInt(4)))
+                .put("remind", c.getInt(5) == 1).put("done", c.getInt(6) == 1)
+                .put("entry_id", c.getLong(7));
+    }
+    JSONArray toolListReminders(boolean includeDone, long from, long to) throws Exception {
+        Cursor c = db.rawQuery("SELECT id,title,note,trigger_at,repeat_type,remind,done,entry_id"
+                + " FROM reminders WHERE trigger_at>=? AND trigger_at<?"
+                + (includeDone ? "" : " AND done=0") + " ORDER BY trigger_at",
+                new String[]{String.valueOf(from), String.valueOf(to)});
+        JSONArray arr = new JSONArray();
+        while (c.moveToNext()) arr.put(reminderRowJson(c));
         c.close(); return arr;
     }
 }
