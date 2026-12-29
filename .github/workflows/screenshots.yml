@@ -1,0 +1,62 @@
+name: screenshots
+# 「记得」模拟器截图验收：自己装 APK、逐屏截图、回传 artifact，不用等真机。
+# 触发：手动 workflow_dispatch 为主（验收时点）；push main 也跑，方便每次合并后自动看界面。
+# 若觉得 push 太频繁，删掉下面 push 段即可，只留手动。
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  screenshots:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # APK 来源：直接取 apk-output 分支现成包（build-apk 产出），比在本 workflow 重打包快得多。
+      # 注意：它对应的是上一次 build-apk 的代码；刚 push 的新代码要等 build-apk 跑完、apk-output 更新后再触发本 workflow，
+      # 否则截的是旧包。手动触发时请确认 apk-output 已是最新。
+      - name: Fetch APK from apk-output branch
+        run: |
+          set -e
+          git fetch --depth 1 origin apk-output
+          git show origin/apk-output:app-debug.apk > app-debug.apk
+          ls -lh app-debug.apk
+
+      # GitHub ubuntu runner 有 KVM，但 /dev/kvm 默认权限不够，模拟器会退回软件加速慢到超时；先放开权限。
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      # arch 必须显式 x86_64 + target google_apis：该镜像带 ARM 翻译层（ndk_translation），
+      # 才能装下 arm64-only 的 APK 并加载 TinyASR 的 arm64 .so。默认 target 可能不带翻译层，会装不上。
+      - name: Run emulator and take screenshots
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: |
+            adb wait-for-device
+            adb install -g -r app-debug.apk
+            adb shell pm grant com.vinci.tinyrecorder android.permission.RECORD_AUDIO || true
+            adb shell pm grant com.vinci.tinyrecorder android.permission.POST_NOTIFICATIONS || true
+            bash scripts/screenshots.sh screenshots
+
+      # 无论截图步成败都回传：截图 PNG + 每页 UI dump XML + logcat + missing/steps 日志。
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jide-screenshots
+          path: screenshots/
+          if-no-files-found: warn
+          retention-days: 14
