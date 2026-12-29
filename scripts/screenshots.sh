@@ -61,9 +61,90 @@ else:
 PY
 }
 
+# ---------- 系统弹窗兜底 ----------
+# 模拟器抖动时会出现 Pixel Launcher ANR（"isn't responding"）弹窗，
+# 叠在录音权限弹窗上，脚本点不到 Allow、底栏全 MISS（screenshots #2/#5 实测）。
+# 这里在 dump 里识别 ANR/崩溃/权限/系统弹窗并点掉；只认系统文案或非本 App 包名的按钮，
+# 不碰 App 自己的界面；点不到也不记 missing（兜底失败不算页面缺失）。
+find_dialog_action() { # $1=xml，输出 "按钮文案 x y"；无弹窗返回非零
+  python3 - "$1" "$PKG" <<'PY'
+import re, sys
+import xml.etree.ElementTree as ET
+path, pkg = sys.argv[1], sys.argv[2]
+try:
+    root = ET.parse(path).getroot()
+except Exception:
+    sys.exit(1)
+parent = {c: p for p in root.iter() for c in p}
+nodes = list(root.iter("node"))
+texts = [(el.get("text", "") or "") for el in nodes]
+joined = "\n".join(texts)
+pkgs = {(el.get("package", "") or "") for el in nodes}
+
+def has(*phrases):
+    return any(p in joined for p in phrases)
+
+anr = has("isn't responding", "is not responding", "not responding",
+          "没有响应", "无响应")
+crash = has("keeps stopping", "has stopped", "已停止运行", "停止运行")
+perm = any("permissioncontroller" in p for p in pkgs) or has(
+    "to record audio", "to send you notifications", "录制音频", "发送通知")
+# 按弹窗类型排按钮优先级（精确匹配，避免中文「允许」误点「不允许」）
+if anr:
+    wanted = ["Wait", "等待", "Close app", "关闭应用"]
+elif crash:
+    wanted = ["Close app", "关闭应用", "OK", "确定"]
+elif perm:
+    wanted = ["While using the app", "使用应用时允许", "使用应用时",
+              "Only this time", "仅这一次", "Allow", "允许"]
+else:
+    # 其他系统弹窗：只点非本 App 包名的通用确认按钮
+    wanted = ["Got it", "知道了", "Dismiss", "OK", "确定"]
+    nodes = [el for el in nodes if (el.get("package", "") or "") not in ("", pkg)]
+
+def bounds(el):
+    m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", el.get("bounds", ""))
+    if not m: return None
+    x1, y1, x2, y2 = map(int, m.groups())
+    return (x1 + x2) // 2, (y1 + y2) // 2
+
+for label in wanted:
+    for el in nodes:
+        if (el.get("text", "") or "") != label:
+            continue
+        node, hops = el, 0
+        while node is not None and node.get("clickable") != "true" and hops < 6:
+            node = parent.get(node); hops += 1
+        xy = bounds(node if node is not None and node.get("clickable") == "true" else el)
+        if xy:
+            print(label, xy[0], xy[1])
+            sys.exit(0)
+sys.exit(1)
+PY
+}
+
+dismiss_dialogs() { # 循环点掉叠放的弹窗（ANR 下面常压着权限框），最多 8 轮
+  local xml="$OUT/.dialog.xml" action label x y round
+  for round in 1 2 3 4 5 6 7 8; do
+    dump_ui "$xml" || return 0
+    action="$(find_dialog_action "$xml")" || return 0
+    # 输出是「按钮文案 x y」，文案可能带空格（While using the app），坐标取最后两个字段
+    x="$(echo "$action" | awk '{print $(NF-1)}')"
+    y="$(echo "$action" | awk '{print $NF}')"
+    label="${action% $x $y}"
+    case "$x$y" in *[!0-9]*) return 0 ;; esac
+    log "dismiss dialog: tap '$label' @ $x $y (round $round)"
+    adb shell input tap "$x" "$y" >/dev/null 2>&1
+    sleep 2
+  done
+  log "WARNING: 弹窗点了 8 轮还没清完，继续往下跑"
+  return 0
+}
+
 tap_needle() { # $1=mode $2=needle $3=说明
   local xml="$OUT/.current.xml" xy
   for i in 1 2 3; do
+    dismiss_dialogs
     if dump_ui "$xml" && xy="$(find_xy "$xml" "$1" "$2")"; then
       log "tap $3 ($1:$2) @ $xy"
       adb shell input tap $xy >/dev/null 2>&1
@@ -77,6 +158,7 @@ tap_needle() { # $1=mode $2=needle $3=说明
 }
 
 shot() { # $1=文件名（不含扩展名） $2=说明
+  dismiss_dialogs
   sleep 1
   if adb shell screencap -p "/sdcard/$1.png" >/dev/null 2>&1 && adb pull "/sdcard/$1.png" "$OUT/$1.png" >/dev/null 2>&1; then
     log "shot $1.png ($2)"
@@ -86,16 +168,19 @@ shot() { # $1=文件名（不含扩展名） $2=说明
   dump_ui "$OUT/$1.xml" || miss "dump 失败：$1 ($2)"
 }
 
-back() { adb shell input keyevent 4 >/dev/null 2>&1; sleep 2; }
+back() { adb shell input keyevent 4 >/dev/null 2>&1; sleep 2; dismiss_dialogs; }
 
 # ---------- 启动 ----------
 adb shell pm clear "$PKG" >/dev/null 2>&1 || true
 adb logcat -c >/dev/null 2>&1 || true
 adb shell am start -n "$PKG/.MainActivity" >/dev/null 2>&1
 sleep 6
-# 首次启动可能弹权限框：预授已在 workflow 用 install -g + pm grant 做过，这里兜底点掉系统弹窗
-tap_needle contains "允许" "权限弹窗允许" >/dev/null 2>&1 || true
-tap_needle contains "Allow" "permission allow" >/dev/null 2>&1 || true
+# 首次启动可能弹权限框，模拟器抖动还会叠 Pixel Launcher ANR 框，且出现有延迟：
+# 预授已在 workflow 用 install -g + pm grant 做过，这里多轮兜底点掉（约 10 秒窗口）
+for i in 1 2 3 4 5; do
+  dismiss_dialogs
+  sleep 2
+done
 
 shot 01-home "首页"
 
