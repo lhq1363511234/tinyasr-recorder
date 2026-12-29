@@ -17,4 +17,7 @@ android {
     aaptOptions { noCompress 'tzf', 'onnx', 'tpar' }
 }
 
-dependencies { implementation 'androidx.core:core:1.13.1' }
+dependencies {
+    implementation 'androidx.core:core:1.13.1'
+    testImplementation 'junit:junit:4.13.2'
+}
