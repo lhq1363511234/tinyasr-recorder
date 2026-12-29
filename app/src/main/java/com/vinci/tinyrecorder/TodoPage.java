@@ -1,6 +1,5 @@
 package com.vinci.tinyrecorder;
 
-import android.app.AlertDialog;
 import android.content.ContentValues;
 import android.content.Context;
 import android.database.Cursor;
@@ -565,7 +564,7 @@ public final class TodoPage {
     }
 
     private void confirmDelete(final Item it) {
-        new AlertDialog.Builder(ctx).setTitle("删除这条" + (it.remind ? "提醒" : "日程") + "？")
+        Design.dialog(ctx).setTitle("删除这条" + (it.remind ? "提醒" : "日程") + "？")
                 .setMessage(it.title == null ? "" : it.title)
                 .setPositiveButton("删除", (d, w) -> {
                     // 先留快照，撤销可完整恢复（含闹钟重排）
@@ -597,7 +596,7 @@ public final class TodoPage {
         items.add("延后10分钟");
         if (it.entryId > 0) items.add("看来源记忆");
         items.add("删除");
-        new AlertDialog.Builder(ctx).setTitle(it.title)
+        Design.dialog(ctx).setTitle(it.title)
                 .setItems(items.toArray(new String[0]), (d, w) -> {
                     String pick = items.get(w);
                     if (pick.startsWith("编辑")) actions.onEdit(it.id);

@@ -1,6 +1,5 @@
 package com.vinci.tinyrecorder;
 
-import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentValues;
@@ -8,6 +7,7 @@ import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.graphics.Typeface;
+import android.media.MediaMetadataRetriever;
 import android.media.MediaPlayer;
 import android.os.Handler;
 import android.os.Looper;
@@ -53,6 +53,7 @@ public final class DetailPage {
         String categoryName(long id);
         void pickCategory(long current, LongConsumer cb);
         void toast(String s);
+        void onRetranscribe(long entryId, String audioPath);
     }
 
     private final Context ctx;
@@ -64,6 +65,7 @@ public final class DetailPage {
     private final LinearLayout playerBar; // 底部固定播放条（详情且有音频时显示）
     private long entryId = -1;
     private MediaPlayer player;
+    private int durationMs; // 进详情页就预读总时长，不等点播放才显示
     private SeekBar seek;
     private TextView timeTv;
     private Button playBtn;
@@ -191,12 +193,16 @@ public final class DetailPage {
         }
 
         // 原始转写（只读；段落点按按字数比例跳音频，打点为精确时间）
-        if (e.raw != null) {
-            content.addView(sectionHead("原始转写（只读）"));
-            addRawParagraphs(e);
-        } else if (isRec && !e.body.isEmpty()) {
+        String rawText = e.raw != null && !e.raw.trim().isEmpty() ? e.raw
+                : (isRec && !e.body.trim().isEmpty() ? e.body : null);
+        if (rawText != null) {
+            content.addView(sectionHead(e.raw != null && !e.raw.trim().isEmpty() ? "原始转写（只读）" : "转写"));
+            Entry shown = e; String keep = e.raw; e.raw = rawText; addRawParagraphs(shown); e.raw = keep;
+        } else if (isRec) {
             content.addView(sectionHead("转写"));
-            content.addView(readingText(e.body));
+            content.addView(Design.emptyState(ctx, pal,
+                    "未识别到文字。这段录音还没有转写文本，可重新转写；说话靠近一点、环境安静些更容易识别。",
+                    "重新转写", () -> act.onRetranscribe(e.id, e.audio)));
         }
 
         // 打点标记：点标记跳到音频对应位置播放
@@ -242,7 +248,7 @@ public final class DetailPage {
     /** 次要操作收进菜单：复制/分享/发给 Muse/邮件/设提醒/改分类/关联/删除。 */
     private void showMoreMenu(Entry e) {
         String[] items = {"复制", "分享", "发给 Muse", "邮件给 Muse", "设提醒", "改分类", "关联记录", "删除"};
-        new AlertDialog.Builder(ctx).setTitle(e.title.isEmpty() ? "无题" : e.title)
+        Design.dialog(ctx).setTitle(e.title.isEmpty() ? "无题" : e.title)
                 .setItems(items, (d, w) -> {
                     switch (w) {
                         case 0: copy(e); break;
@@ -264,7 +270,7 @@ public final class DetailPage {
     private String shareBody(Entry e) {
         String edited = note(e.id, "edited");
         if (!edited.isEmpty()) return edited;
-        return e.raw != null ? e.raw : e.body;
+        return e.raw != null && !e.raw.trim().isEmpty() ? e.raw : e.body;
     }
 
     private void copy(Entry e) {
@@ -274,7 +280,7 @@ public final class DetailPage {
     }
 
     private void confirmDelete(Entry e) {
-        new AlertDialog.Builder(ctx).setTitle("删除这条记录？")
+        Design.dialog(ctx).setTitle("删除这条记录？")
                 .setMessage("条目、整理稿与关联会被删除；原始录音文件保留在录音列表。")
                 .setPositiveButton("删除", (d, w) -> {
                     stopPlayer();
@@ -377,7 +383,7 @@ public final class DetailPage {
         while (c.moveToNext()) { ids.add(c.getLong(0)); names.add(nz(c.getString(1))); }
         c.close();
         if (ids.isEmpty()) { act.toast("还没有其他记录可关联"); return; }
-        new AlertDialog.Builder(ctx).setTitle("关联一条记录")
+        Design.dialog(ctx).setTitle("关联一条记录")
                 .setItems(names.toArray(new String[0]), (d, w) -> {
                     ContentValues cv = new ContentValues();
                     cv.put("entry_id", e.id); cv.put("linked_id", ids.get(w));
@@ -402,7 +408,8 @@ public final class DetailPage {
         playBtn.setContentDescription("播放或暂停录音");
         playBtn.setOnClickListener(v -> togglePlay());
         row.addView(playBtn);
-        timeTv = Design.caption(ctx, pal, "00:00 / --:--");
+        durationMs = probeDuration(e.audio);
+        timeTv = Design.caption(ctx, pal, "00:00 / " + (durationMs > 0 ? mmss(durationMs) : "--:--"));
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-2, -2);
         tlp.leftMargin = Design.dp(ctx, 12);
         timeTv.setLayoutParams(tlp);
@@ -413,8 +420,9 @@ public final class DetailPage {
         seek.setContentDescription("播放进度，可拖动跳转");
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
-                if (fromUser && player != null)
-                    timeTv.setText(mmss(player.getDuration() * p / 1000) + " / " + mmss(player.getDuration()));
+                int dur = player != null ? player.getDuration() : durationMs;
+                if (fromUser && dur > 0)
+                    timeTv.setText(mmss(dur * p / 1000) + " / " + mmss(dur));
             }
             public void onStartTrackingTouch(SeekBar sb) { seekTracking = true; ensurePlayer(playerEntry); }
             public void onStopTrackingTouch(SeekBar sb) {
@@ -423,6 +431,28 @@ public final class DetailPage {
             }
         });
         playerBar.addView(seek);
+    }
+
+
+    /** 预读音频总时长（毫秒）：先问系统元数据，WAV 再按文件大小兜底（16kHz 单声道 16bit=32000B/s）。 */
+    private static int probeDuration(String path) {
+        if (path == null) return 0;
+        MediaMetadataRetriever r = new MediaMetadataRetriever();
+        try {
+            r.setDataSource(path);
+            String d = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+            if (d != null) {
+                int ms = Integer.parseInt(d);
+                if (ms > 0) return ms;
+            }
+        } catch (Exception ignored) {
+        } finally {
+            try { r.release(); } catch (Exception ignored) {}
+        }
+        File f = new File(path);
+        if (path.toLowerCase(Locale.US).endsWith(".wav") && f.length() > 44)
+            return (int) ((f.length() - 44) / 32);
+        return 0;
     }
 
     private void ensurePlayer(Entry e) {
@@ -436,7 +466,8 @@ public final class DetailPage {
                 if (seek != null) seek.setProgress(0);
                 if (timeTv != null) timeTv.setText("00:00 / " + mmss(mp.getDuration()));
             });
-            if (timeTv != null) timeTv.setText("00:00 / " + mmss(player.getDuration()));
+            durationMs = player.getDuration();
+            if (timeTv != null) timeTv.setText("00:00 / " + mmss(durationMs));
         } catch (Exception ex) {
             player = null;
             act.toast("音频打不开");

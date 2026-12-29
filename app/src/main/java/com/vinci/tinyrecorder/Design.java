@@ -1,5 +1,7 @@
 package com.vinci.tinyrecorder;
 
+import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Color;
@@ -15,10 +17,14 @@ import android.animation.ValueAnimator;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.Button;
 import android.widget.EditText;
+import android.graphics.drawable.ColorDrawable;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.TextView;
 
 /**
@@ -306,6 +312,95 @@ public final class Design {
         v.setBackgroundColor(p.divider);
         v.setLayoutParams(new LinearLayout.LayoutParams(-1, Math.max(1, dp(ctx, 1) / 2)));
         return v;
+    }
+
+
+    // ---------- 弹窗主题（全站统一） ----------
+    /**
+     * 弹窗必须跟 App 自己的深浅色（设置里的 theme_mode）走，不能跟系统走：
+     * 用户系统深色 + App 浅色暖纸时，系统默认弹窗是深灰，与暖纸主题不一致
+     * （2026-12-30 真机截图：转写完成弹窗、详情更多菜单）。
+     * 全站 AlertDialog 一律用 Design.dialog(ctx) 建，禁止裸 new AlertDialog.Builder。
+     */
+    public static int dialogTheme(Context ctx) {
+        return palette(ctx).dark
+                ? android.R.style.Theme_Material_Dialog_Alert
+                : android.R.style.Theme_Material_Light_Dialog_Alert;
+    }
+    /** Activity 主题同理按 palette 选，默认控件（输入框/列表/开关）才不串色。 */
+    public static int activityTheme(Context ctx) {
+        return palette(ctx).dark
+                ? android.R.style.Theme_Material_NoActionBar
+                : android.R.style.Theme_Material_Light_NoActionBar;
+    }
+    public static AlertDialog.Builder dialog(Context ctx) {
+        return new ThemedDialogBuilder(ctx);
+    }
+    private static final class ThemedDialogBuilder extends AlertDialog.Builder {
+        ThemedDialogBuilder(Context ctx) { super(ctx, dialogTheme(ctx)); }
+        @Override public AlertDialog show() {
+            AlertDialog d = super.show();
+            styleDialog(d);
+            return d;
+        }
+    }
+    /** 弹窗外观：暖纸/深色底 + 大圆角 + 品牌色按钮 + 列表/输入框同色系。 */
+    public static void styleDialog(Dialog d) {
+        if (d == null) return;
+        Context ctx = d.getContext();
+        Palette p = palette(ctx);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(rounded(p.bg, 20, ctx));
+            styleDialogView(w.getDecorView(), p);
+        }
+        if (d instanceof AlertDialog) {
+            AlertDialog ad = (AlertDialog) d;
+            styleDialogButton(ad.getButton(AlertDialog.BUTTON_POSITIVE), p, p.brand, true);
+            styleDialogButton(ad.getButton(AlertDialog.BUTTON_NEGATIVE), p, p.text2, false);
+            styleDialogButton(ad.getButton(AlertDialog.BUTTON_NEUTRAL), p, p.brand, false);
+        }
+    }
+    private static void styleDialogButton(Button b, Palette p, int color, boolean bold) {
+        if (b == null) return;
+        b.setTextColor(color);
+        b.setAllCaps(false);
+        b.setTypeface(Typeface.DEFAULT, bold ? Typeface.BOLD : Typeface.NORMAL);
+    }
+    private static void styleDialogView(View v, Palette p) {
+        if (v == null) return;
+        Context ctx = v.getContext();
+        if (v instanceof EditText) {
+            EditText et = (EditText) v;
+            et.setTextColor(p.text);
+            et.setHintTextColor(p.text2);
+            et.setBackground(rounded(p.surface2, RADIUS_INPUT, ctx));
+            int pad = dp(ctx, 14);
+            et.setPadding(pad, dp(ctx, 10), pad, dp(ctx, 10));
+        } else if (v instanceof ListView) {
+            ListView lv = (ListView) v;
+            lv.setDivider(new ColorDrawable(p.divider));
+            lv.setDividerHeight(Math.max(1, dp(ctx, 1) / 2));
+            lv.setSelector(rounded(p.brandSoft, 0, ctx));
+            // 菜单项是 show 之后才挂上的，挂上时再上色
+            lv.setOnHierarchyChangeListener(new ViewGroup.OnHierarchyChangeListener() {
+                public void onChildViewAdded(View parent, View child) { styleDialogView(child, p); }
+                public void onChildViewRemoved(View parent, View child) {}
+            });
+        } else if (v instanceof TextView && !(v instanceof Button)) {
+            TextView tv = (TextView) v;
+            tv.setTextColor(p.text);
+            if (v.getId() == android.R.id.title) {
+                tv.setTextSize(18);
+                tv.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            } else if (v.getId() == android.R.id.message) {
+                tv.setTextSize(15);
+            }
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) styleDialogView(g.getChildAt(i), p);
+        }
     }
 
     // ---------- 动效 ----------

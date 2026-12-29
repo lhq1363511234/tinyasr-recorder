@@ -70,6 +70,7 @@ public class MainActivity extends Activity {
 
     void buildUi() {
         pal = Design.palette(this); // 设计系统：深浅跟随系统，颜色只走 token
+        setTheme(Design.activityTheme(this)); // 默认控件/弹窗跟 App 深浅色走，不跟系统串色
         if (getWindow() != null) {
             getWindow().setStatusBarColor(pal.bg);
             getWindow().setNavigationBarColor(pal.surface);
@@ -111,6 +112,10 @@ public class MainActivity extends Activity {
             public void pickCategory(long cur, java.util.function.LongConsumer cb) {
                 MainActivity.this.pickCategory(cur, cat -> cb.accept(cat)); }
             public void toast(String t) { MainActivity.this.toast(t); }
+            public void onRetranscribe(long id, String audio) {
+                if (audio == null || audio.isEmpty()) { toast("这条没有录音文件，无法重新转写"); return; }
+                retranscribe(new File(audio), id);
+            }
         });
         detailPage.root.setVisibility(View.GONE);
         frame.addView(detailPage.root);
@@ -359,7 +364,7 @@ public class MainActivity extends Activity {
     }
     void confirmDiscard() {
         if (!recording) return;
-        new AlertDialog.Builder(this).setTitle("放弃这次录音？")
+        Design.dialog(this).setTitle("放弃这次录音？")
             .setMessage("已录内容不会保存、不会转写。")
             .setPositiveButton("放弃", (d, w) -> discardRec())
             .setNegativeButton("继续录音", null).show();
@@ -391,21 +396,102 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             float[] floats = new float[pcm.length / 2];
             for (int i = 0; i < floats.length; i++) floats[i] = (short)(pcm[2*i] | (pcm[2*i+1] << 8)) / 32768f;
-            String text = nativeTranscribe(modelFile("zh.tzf").getAbsolutePath(), modelFile("silero_vad.onnx").getAbsolutePath(),
-                    modelFile("tinypar.tpar").getAbsolutePath(), floats);
+            String text = transcribePcm(floats);
             long now = System.currentTimeMillis();
-            ContentValues cv = new ContentValues();
-            cv.put("title", "录音 " + new SimpleDateFormat("MM-dd HH:mm", Locale.US).format(new Date(now)));
-            cv.put("body", text); cv.put("tags", "录音"); cv.put("created", now); cv.put("updated", now); cv.put("audio", wav.getAbsolutePath());
-            cv.put("category_id", recCategory(wav.getAbsolutePath()));
+            String title = "录音 " + new SimpleDateFormat("MM-dd HH:mm", Locale.US).format(new Date(now));
+            String marks = null;
             if (!recMarks.isEmpty()) { StringBuilder mb = new StringBuilder();
                 for (int i = 0; i < recMarks.size(); i++) { if (i > 0) mb.append(","); mb.append(recMarks.get(i) / 1000); }
-                cv.put("marks", mb.toString()); }
-            db.insert("entries", null, cv);
-            String title = cv.getAsString("title");
-            ui.post(() -> { transcribing = false; recordPage.showIdle("准备好了"); recordPage.showResult(text); refreshKb(""); if (curPage==3) homePage.refresh(); toast("已转写并入库");
-                promptSendToMuse(title, now, text); });
+                marks = mb.toString(); }
+            long entryId = saveTranscription(wav, title, text, marks);
+            ui.post(() -> afterTranscribe(title, now, text, wav, entryId));
         }).start();
+    }
+
+    // ---------- 转写全链：诊断 / 空结果重试 / 原文冻结入库 ----------
+    volatile String lastTranscribeDiag = "";
+    static boolean transcribeFailed(String text) {
+        return text == null || text.trim().isEmpty()
+                || text.startsWith("模型加载失败") || text.startsWith("转写初始化失败");
+    }
+    String transcribePcm(float[] floats) {
+        float peak = 0; double sq = 0;
+        for (float v : floats) { peak = Math.max(peak, Math.abs(v)); sq += (double) v * v; }
+        double rms = floats.length == 0 ? 0 : Math.sqrt(sq / floats.length);
+        String text = nativeTranscribe(modelFile("zh.tzf").getAbsolutePath(),
+                modelFile("silero_vad.onnx").getAbsolutePath(),
+                modelFile("tinypar.tpar").getAbsolutePath(), floats);
+        String diag = String.format(Locale.US, "时长 %.1f 秒 · 峰值 %.2f · RMS %.3f · 识别 %d 字",
+                floats.length / 16000.0, peak, rms, text == null ? 0 : text.trim().length());
+        if (transcribeFailed(text) && peak > 0.001f && peak < 0.9f) {
+            // 空结果且音量偏低：归一化增益再试一次（VAD/识别对低音量不敏感时兜底）
+            float gain = Math.min(0.95f / peak, 12f);
+            float[] loud = new float[floats.length];
+            for (int i = 0; i < floats.length; i++) loud[i] = Math.max(-1f, Math.min(1f, floats[i] * gain));
+            String retry = nativeTranscribe(modelFile("zh.tzf").getAbsolutePath(),
+                    modelFile("silero_vad.onnx").getAbsolutePath(),
+                    modelFile("tinypar.tpar").getAbsolutePath(), loud);
+            diag += String.format(Locale.US, " · 增益 x%.1f 重试识别 %d 字", gain,
+                    retry == null ? 0 : retry.trim().length());
+            if (!transcribeFailed(retry)) text = retry;
+        }
+        lastTranscribeDiag = diag;
+        android.util.Log.i("JideASR", diag + " text=" + (text == null ? "null" : text.trim()));
+        return text == null ? "" : text;
+    }
+    /** 条目 + 原始转写冻结同事务入库；同音频已有条目则更新正文（重新转写不堆重复条目）。 */
+    long saveTranscription(File wav, String title, String text, String marks) {
+        long now = System.currentTimeMillis();
+        long entryId = -1;
+        db.beginTransaction();
+        try {
+            Cursor c = db.rawQuery("SELECT id FROM entries WHERE audio=? ORDER BY created DESC LIMIT 1",
+                    new String[]{wav.getAbsolutePath()});
+            if (c.moveToFirst()) entryId = c.getLong(0);
+            c.close();
+            ContentValues cv = new ContentValues();
+            cv.put("body", text); cv.put("updated", now);
+            if (marks != null && !marks.isEmpty()) cv.put("marks", marks);
+            if (entryId > 0) {
+                db.update("entries", cv, "id=?", new String[]{String.valueOf(entryId)});
+            } else {
+                cv.put("title", title); cv.put("tags", "录音"); cv.put("created", now);
+                cv.put("audio", wav.getAbsolutePath()); cv.put("category_id", recCategory(wav.getAbsolutePath()));
+                entryId = db.insert("entries", null, cv);
+            }
+            if (entryId > 0 && !text.trim().isEmpty()) {
+                Cursor t = db.rawQuery("SELECT raw_text FROM transcripts WHERE entry_id=?",
+                        new String[]{String.valueOf(entryId)});
+                boolean hasRaw = t.moveToFirst() && t.getString(0) != null && !t.getString(0).trim().isEmpty();
+                boolean hasRow = t.getCount() > 0; t.close();
+                if (!hasRow) { // 原文冻结：transcripts 触发器保护，永不改
+                    ContentValues tv = new ContentValues();
+                    tv.put("entry_id", entryId); tv.put("raw_text", text);
+                    tv.put("language", "zh-Hans"); tv.put("model", "tinyasr-zh");
+                    tv.put("source", "recording"); tv.put("created", now);
+                    db.insert("transcripts", null, tv);
+                } else if (!hasRaw) {
+                    android.util.Log.w("JideASR", "transcripts 已有空行，正文以 entries.body 显示 entry=" + entryId);
+                }
+            }
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+        return entryId;
+    }
+    void afterTranscribe(String title, long createdMs, String text, File wav, long entryId) {
+        transcribing = false; recordPage.showIdle("准备好了"); recordPage.showResult(text);
+        refreshKb(""); if (curPage == 3) homePage.refresh();
+        if (curPage == 4 && entryId > 0) detailPage.show(entryId);
+        if (transcribeFailed(text)) {
+            toast("未识别到文字，录音已保存");
+            Design.dialog(this).setTitle("未识别到文字")
+                .setMessage("这段录音没有转出文字（" + lastTranscribeDiag + "）。录音已保存，可重新转写；说话靠近一点、环境安静些更容易识别。")
+                .setPositiveButton("重新转写", (d, w) -> retranscribe(wav, entryId))
+                .setNegativeButton("知道了", null).show();
+        } else {
+            toast("已转写并入库");
+            promptSendToMuse(title, createdMs, text);
+        }
     }
     void writeWav(File f, byte[] pcm) throws IOException {
         try (FileOutputStream o = new FileOutputStream(f)) {
@@ -433,7 +519,7 @@ public class MainActivity extends Activity {
         buildCatRow(recCatRow, true);
     }
     void recMenu(File f) {
-        new AlertDialog.Builder(this).setTitle(f.getName())
+        Design.dialog(this).setTitle(f.getName())
             .setItems(new String[]{"播放/停止","改分类","重新转写","发转写给 Muse","发邮件给 Muse","分享音频","删除"}, (d,w) -> {
                 if (w == 0) playToggle(f);
                 else if (w == 1) pickCategory(recCategory(f.getAbsolutePath()), cat -> {
@@ -443,7 +529,7 @@ public class MainActivity extends Activity {
                 else if (w == 3) sendRecToMuse(f, false);
                 else if (w == 4) sendRecToMuse(f, true);
                 else if (w == 5) shareFile(f, "audio/wav");
-                else new AlertDialog.Builder(this).setMessage("删除这条录音？（知识库条目保留）")
+                else Design.dialog(this).setMessage("删除这条录音？（知识库条目保留）")
                     .setPositiveButton("删除",(x,y)->{ f.delete(); db.delete("recordings","path=?",new String[]{f.getAbsolutePath()}); refreshRecs(); }).setNegativeButton("取消",null).show();
             }).show();
     }
@@ -454,22 +540,20 @@ public class MainActivity extends Activity {
         try { player.setDataSource(f.getAbsolutePath()); player.prepare(); player.start(); playingPath = f.getAbsolutePath();
             player.setOnCompletionListener(mp -> { mp.release(); player = null; }); } catch (IOException e) { toast("播放失败"); }
     }
-    void retranscribe(File f) {
+    void retranscribe(File f) { retranscribe(f, -1); }
+    void retranscribe(File f, long refreshEntryId) {
+        if (transcribing) { toast("正在转写，稍等"); return; }
         transcribing = true; recordPage.showTranscribing();
         new Thread(() -> {
             try {
                 byte[] all = readAll(new FileInputStream(f)); int off = 44;
-                float[] floats = new float[(all.length-off)/2];
-                for (int i=0;i<floats.length;i++) floats[i] = (short)(all[off+2*i] | (all[off+2*i+1]<<8))/32768f;
-                String text = nativeTranscribe(modelFile("zh.tzf").getAbsolutePath(), modelFile("silero_vad.onnx").getAbsolutePath(),
-                        modelFile("tinypar.tpar").getAbsolutePath(), floats);
-                long now = System.currentTimeMillis(); ContentValues cv = new ContentValues();
-                cv.put("title","录音 "+f.getName().replace(".wav","")); cv.put("body",text); cv.put("tags","录音");
-                cv.put("created",now); cv.put("updated",now); cv.put("audio",f.getAbsolutePath()); cv.put("category_id", recCategory(f.getAbsolutePath()));
-                db.insert("entries",null,cv);
-                String title = cv.getAsString("title");
-                ui.post(() -> { transcribing = false; recordPage.showIdle("准备好了"); recordPage.showResult(text); refreshKb("");
-                    promptSendToMuse(title, now, text); });
+                float[] floats = new float[Math.max(0,(all.length-off)/2)];
+                for (int i=0;i<floats.length;i++) floats[i] = (short)((all[off+2*i] & 0xff) | (all[off+2*i+1]<<8))/32768f;
+                String text = transcribePcm(floats);
+                long now = System.currentTimeMillis();
+                String title = "录音 " + f.getName().replace(".wav","");
+                long entryId = saveTranscription(f, title, text, null);
+                ui.post(() -> afterTranscribe(title, now, text, f, entryId > 0 ? entryId : refreshEntryId));
             } catch (IOException e) { ui.post(() -> { transcribing = false; recordPage.showIdle("准备好了"); recordPage.showError("读取录音失败"); }); }
         }).start();
     }
@@ -569,11 +653,11 @@ public class MainActivity extends Activity {
         }).start();
     }
     ProgressDialog progressDialog(String title) {
-        ProgressDialog pd = new ProgressDialog(this);
+        ProgressDialog pd = new ProgressDialog(this, Design.dialogTheme(this));
         pd.setTitle(title);
         pd.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
         pd.setMax(100); pd.setCancelable(false);
-        pd.show();
+        pd.show(); Design.styleDialog(pd);
         return pd;
     }
     void recreateToPage(int page) {
@@ -592,7 +676,7 @@ public class MainActivity extends Activity {
                         (stage, pct) -> ui.post(() -> { pd.setMessage(stage); pd.setProgress(pct); }));
                 ui.post(() -> { pd.dismiss();
                     if (settingsPage != null) settingsPage.refresh();
-                    new AlertDialog.Builder(this).setTitle("备份完成")
+                    Design.dialog(this).setTitle("备份完成")
                         .setMessage(info.file.getName() + "\n" + info.summary()
                                 + "\n\n建议分享一份到电脑/云盘，手机丢了也能恢复。")
                         .setPositiveButton("分享备份包", (d, w) -> shareFile(info.file, "application/zip", "分享备份包"))
@@ -610,7 +694,7 @@ public class MainActivity extends Activity {
                 BackupManager.BackupInfo info = BackupManager.verify(f,
                         (stage, pct) -> ui.post(() -> { pd.setMessage(stage); pd.setProgress(pct); }));
                 ui.post(() -> { pd.dismiss();
-                    new AlertDialog.Builder(this).setTitle("恢复这个备份？")
+                    Design.dialog(this).setTitle("恢复这个备份？")
                         .setMessage(info.file.getName() + "\n" + info.summary()
                                 + "\n\n恢复会用备份内容替换当前全部记忆、录音与提醒。"
                                 + "恢复前自动留回滚副本，失败自动还原。")
@@ -618,7 +702,7 @@ public class MainActivity extends Activity {
                         .setNegativeButton("取消", null).show(); });
             } catch (Exception e) {
                 ui.post(() -> { pd.dismiss();
-                    new AlertDialog.Builder(this).setTitle("备份校验未通过")
+                    Design.dialog(this).setTitle("备份校验未通过")
                         .setMessage(e.getMessage() + "\n\n现有数据未做任何改动。")
                         .setPositiveButton("知道了", null).show(); });
             }
@@ -636,7 +720,7 @@ public class MainActivity extends Activity {
                     recreateToPage(6); });
             } catch (Exception e) {
                 ui.post(() -> { pd.dismiss();
-                    new AlertDialog.Builder(this).setTitle("恢复失败")
+                    Design.dialog(this).setTitle("恢复失败")
                         .setMessage(e.getMessage() + "\n\n已尝试回滚到恢复前状态，点确定重新打开确认。")
                         .setPositiveButton("重新打开", (d, w) -> recreateToPage(6)).show(); });
             }
@@ -682,13 +766,13 @@ public class MainActivity extends Activity {
         List<String> items = new ArrayList<>(); items.add("未分类" + (current==0?" ✓":""));
         for (int i=0;i<ids.size();i++) items.add(names.get(i) + (ids.get(i)==current?" ✓":""));
         items.add("＋ 新建分类…");
-        new AlertDialog.Builder(this).setTitle("选择分类")
+        Design.dialog(this).setTitle("选择分类")
             .setItems(items.toArray(new String[0]), (d,w) -> {
                 if (w == 0) cb.onPick(0);
                 else if (w <= ids.size()) cb.onPick(ids.get(w-1));
                 else {
                     EditText et = new EditText(this); et.setHint("分类名，如：茶 / 创业 / 家人");
-                    new AlertDialog.Builder(this).setTitle("新建分类").setView(et)
+                    Design.dialog(this).setTitle("新建分类").setView(et)
                         .setPositiveButton("创建", (x,y) -> { String n = et.getText().toString().trim();
                             if (n.isEmpty()) { toast("分类名不能为空"); return; }
                             cb.onPick(ensureCategory(n)); })
@@ -737,21 +821,21 @@ public class MainActivity extends Activity {
             items.add(names.get(i) + "（" + n + " 条）");
         }
         items.add("＋ 新建分类…");
-        new AlertDialog.Builder(this).setTitle("分类管理（未分类为系统类）")
+        Design.dialog(this).setTitle("分类管理（未分类为系统类）")
             .setItems(items.toArray(new String[0]), (d,w) -> {
                 if (w == ids.size()) {
                     EditText et = new EditText(this); et.setHint("分类名");
-                    new AlertDialog.Builder(this).setTitle("新建分类").setView(et)
+                    Design.dialog(this).setTitle("新建分类").setView(et)
                         .setPositiveButton("创建", (x,y) -> { String n = et.getText().toString().trim();
                             if (!n.isEmpty()) { ensureCategory(n); refreshAll(); } })
                         .setNegativeButton("取消", null).show();
                 } else {
                     long cid = ids.get(w); String old = names.get(w);
-                    new AlertDialog.Builder(this).setTitle(old)
+                    Design.dialog(this).setTitle(old)
                         .setItems(new String[]{"重命名","删除分类（条目变未分类，不删内容）"}, (x,y) -> {
                             if (y == 0) {
                                 EditText et = new EditText(this); et.setText(old);
-                                new AlertDialog.Builder(this).setTitle("重命名分类").setView(et)
+                                Design.dialog(this).setTitle("重命名分类").setView(et)
                                     .setPositiveButton("保存", (a,b2) -> { String n = et.getText().toString().trim();
                                         if (n.isEmpty() || n.equals("未分类")) { toast("名字不合法"); return; }
                                         ContentValues cv = new ContentValues(); cv.put("name", n);
@@ -760,7 +844,7 @@ public class MainActivity extends Activity {
                                         refreshAll(); })
                                     .setNegativeButton("取消", null).show();
                             } else {
-                                new AlertDialog.Builder(this).setMessage("删除分类「" + old + "」？里面的录音和条目不会删，变为未分类。")
+                                Design.dialog(this).setMessage("删除分类「" + old + "」？里面的录音和条目不会删，变为未分类。")
                                     .setPositiveButton("删除", (a,b2) -> {
                                         ContentValues cv = new ContentValues(); cv.put("category_id", 0);
                                         db.update("entries", cv, "category_id=?", new String[]{String.valueOf(cid)});
@@ -780,7 +864,7 @@ public class MainActivity extends Activity {
     // ---------- 日历 / 提醒（全部在本软件内，不连别的） ----------
     void showPage(int p) {
         if (recording && p != 0 && curPage == 0) { // 录音中离开：退出确认
-            new AlertDialog.Builder(this).setTitle("正在录音")
+            Design.dialog(this).setTitle("正在录音")
                 .setMessage("离开录音页不会停止录音，录音会继续。确定离开？")
                 .setPositiveButton("离开", (d, w) -> showPageForce(p))
                 .setNegativeButton("留在录音页", null).show();
@@ -829,7 +913,7 @@ public class MainActivity extends Activity {
     void refreshCalendar() { if (todoPage != null) todoPage.refresh(); }
     void maybeExactAlarmPrompt() {
         if (Build.VERSION.SDK_INT >= 31 && !Reminders.canExact(this))
-            new AlertDialog.Builder(this).setTitle("精确闹钟权限未开")
+            Design.dialog(this).setTitle("精确闹钟权限未开")
                 .setMessage("没开精确闹钟，提醒可能延迟几分钟。去系统设置开启「闹钟和提醒」后，到点准时响。")
                 .setPositiveButton("去开启", (d,w) -> {
                     try { startActivity(new Intent("android.settings.REQUEST_SCHEDULE_EXACT_ALARM",
@@ -868,10 +952,10 @@ public class MainActivity extends Activity {
         Runnable updBtns = () -> { dateBtn.setText("日期：" + new SimpleDateFormat("yyyy-MM-dd E", Locale.CHINA).format(when.getTime()));
             timeBtn.setText("时间：" + new SimpleDateFormat("HH:mm", Locale.US).format(when.getTime())); };
         updBtns.run();
-        dateBtn.setOnClickListener(v -> new DatePickerDialog(this, (p,y,m,d) -> {
+        dateBtn.setOnClickListener(v -> new DatePickerDialog(this, Design.dialogTheme(this), (p,y,m,d) -> {
             when.set(y,m,d); updBtns.run(); },
             when.get(Calendar.YEAR), when.get(Calendar.MONTH), when.get(Calendar.DAY_OF_MONTH)).show());
-        timeBtn.setOnClickListener(v -> new TimePickerDialog(this, (p,h,mi) -> {
+        timeBtn.setOnClickListener(v -> new TimePickerDialog(this, Design.dialogTheme(this), (p,h,mi) -> {
             when.set(Calendar.HOUR_OF_DAY,h); when.set(Calendar.MINUTE,mi); updBtns.run(); },
             when.get(Calendar.HOUR_OF_DAY), when.get(Calendar.MINUTE), true).show());
         Spinner repeatSp = new Spinner(this);
@@ -897,7 +981,7 @@ public class MainActivity extends Activity {
         form.addView(remindCb);
         TextView linkTv = new TextView(this); linkTv.setText("关联知识库条目："); form.addView(linkTv); form.addView(entrySp);
         ScrollView sv = new ScrollView(this); sv.addView(form);
-        new AlertDialog.Builder(this).setTitle(id >= 0 ? "编辑提醒/日程" : "新建提醒/日程").setView(sv)
+        Design.dialog(this).setTitle(id >= 0 ? "编辑提醒/日程" : "新建提醒/日程").setView(sv)
             .setPositiveButton("保存", (d,w) -> {
                 String title = titleEt.getText().toString().trim();
                 if (title.isEmpty()) { toast("标题不能为空"); return; }
@@ -948,7 +1032,7 @@ public class MainActivity extends Activity {
     }
     void promptSendToMuse(String title, long createdMs, String body) {
         if (!getSharedPreferences("settings", MODE_PRIVATE).getBoolean("prompt_send_claude", true)) return;
-        new AlertDialog.Builder(this).setTitle("转写完成")
+        Design.dialog(this).setTitle("转写完成")
             .setMessage("已存入知识库。要发给 Muse 吗？")
             .setPositiveButton("发给 Muse", (d,w) -> shareToMuse(title, createdMs, body))
             .setNeutralButton("发邮件给 Muse", (d,w) -> emailToMuse(title, createdMs, body))
@@ -1003,7 +1087,7 @@ public class MainActivity extends Activity {
         info.append("开启后，同一网络内凭令牌即可访问你的录音分类和知识库（可读可写）。")
             .append("服务随 App 前台运行，关 App 即停。手机装 Tailscale 后用 100.x 地址，外网也能连。");
         TextView tv = new TextView(this); tv.setText(info.toString()); tv.setPadding(40,30,40,30); tv.setTextIsSelectable(true);
-        new AlertDialog.Builder(this).setTitle("MCP 服务（让 Muse 直连管理）").setView(tv)
+        Design.dialog(this).setTitle("MCP 服务（让 Muse 直连管理）").setView(tv)
             .setPositiveButton(mcpRunning ? "关闭服务" : "开启服务", (d,w) -> { if (mcpRunning) stopMcp(); else startMcp(); })
             .setNeutralButton("重置令牌", (d,w) -> { getSharedPreferences("mcp", MODE_PRIVATE).edit()
                     .putString("token", newToken()).apply(); toast("令牌已重置，旧令牌失效"); mcpDialog(); })

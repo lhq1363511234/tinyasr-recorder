@@ -392,7 +392,7 @@ public final class SettingsPage {
             }
             restore.setOnClickListener(v -> actions.onRestoreBackup(f));
             share.setOnClickListener(v -> actions.onShareBackup(f));
-            del.setOnClickListener(v -> new android.app.AlertDialog.Builder(ctx)
+            del.setOnClickListener(v -> Design.dialog(ctx)
                     .setTitle("删除这个备份？")
                     .setMessage(f.getName() + "\n删除后无法恢复（现有数据不受影响）。")
                     .setPositiveButton("删除", (d, w) -> {

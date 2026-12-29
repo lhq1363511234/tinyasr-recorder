@@ -1,6 +1,5 @@
 package com.vinci.tinyrecorder;
 
-import android.app.AlertDialog;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -226,7 +225,7 @@ public final class OrganizePage {
                 + (mergeTags ? "\n关键词合并进标签" : "")
                 + (links > 0 ? "\n关联 " + links + " 条记录" : "")
                 + "\n\n原始转写与正文不动。";
-        new AlertDialog.Builder(ctx).setTitle("确认保存整理结果？").setMessage(msg)
+        Design.dialog(ctx).setTitle("确认保存整理结果？").setMessage(msg)
                 .setPositiveButton("保存", (d, w) -> {
                     saveNote(id, "summary", summaryEt.getText().toString().trim());
                     saveNote(id, "keypoints", keysEt.getText().toString().trim());
