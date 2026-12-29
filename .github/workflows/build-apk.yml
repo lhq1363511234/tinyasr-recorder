@@ -1,0 +1,66 @@
+name: build-apk
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Install Android SDK packages
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264" "cmake;3.22.1"
+      - name: Build TinyASR Rust static lib (arm64)
+        run: |
+          set -e
+          rustup target add aarch64-linux-android
+          git clone --depth 1 https://github.com/dkaraush/tinyasr.git /tmp/tinyasr
+          cd /tmp/tinyasr
+          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264
+          TOOLCHAIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TOOLCHAIN/aarch64-linux-android26-clang
+          export CC_aarch64_linux_android=$TOOLCHAIN/aarch64-linux-android26-clang
+          export AR_aarch64_linux_android=$TOOLCHAIN/llvm-ar
+          cargo build --release --features c-api --target aarch64-linux-android
+          mkdir -p $GITHUB_WORKSPACE/app/libs/arm64-v8a
+          cp target/aarch64-linux-android/release/libtinyasr.a $GITHUB_WORKSPACE/app/libs/arm64-v8a/
+          ls -lh $GITHUB_WORKSPACE/app/libs/arm64-v8a/
+      - name: Download Chinese model into assets
+        run: |
+          set -e
+          cd app/src/main/assets
+          for f in zh.tzf.gz silero_vad.onnx.gz tinypar.tpar.gz; do
+            curl -L --fail -o $f https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/$f
+          done
+          gunzip -f zh.tzf.gz silero_vad.onnx.gz tinypar.tpar.gz
+          ls -lh
+      - name: Build debug APK
+        run: |
+          set +e
+          gradle :app:assembleDebug --console=plain > build-log.txt 2>&1
+          echo "GRADLE_RC=$?" >> build-log.txt
+          tail -n 50 build-log.txt
+      - name: Publish output to apk-output branch
+        run: |
+          rm -rf /tmp/out && mkdir -p /tmp/out
+          cp build-log.txt /tmp/out/ || true
+          find app/build/outputs/apk -name '*.apk' -exec cp {} /tmp/out/ \; || true
+          ls -lh /tmp/out
+          cd /tmp/out
+          git init -b apk-output
+          git config user.email "ci@github-actions"
+          git config user.name "github-actions"
+          git add -A
+          git commit -m "apk build output"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" apk-output
