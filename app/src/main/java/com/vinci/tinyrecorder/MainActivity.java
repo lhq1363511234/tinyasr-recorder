@@ -16,14 +16,17 @@ public class MainActivity extends Activity {
     // recorder state
     AudioRecord recorder; Thread recThread; volatile boolean recording, paused;
     ByteArrayOutputStream pcmBuf; long recStartMs, pausedAccum, pauseStart; Handler ui = new Handler(Looper.getMainLooper());
-    TextView timerTv, levelTv, statusTv; Button recBtn, pauseBtn;
-    LinearLayout pageRec, pageKb, pageCal; ListView recList, kbList; EditText searchEt;
-    LinearLayout calGrid, calDayList, remListBox; TextView calTitleTv, calDayTv;
-    int calYear, calMonth, calSelDay; boolean showAllReminders;
+    RecordPage recordPage; volatile boolean transcribing;
+    LinearLayout pageKb; ListView recList, kbList; EditText searchEt;
+    TodoPage todoPage; // 模块5：待办与提醒页（分组/滑动/日历双视图）
+    int calYear, calMonth, calSelDay;
     ArrayAdapter<String> recAdapter, kbAdapter; List<File> recFiles = new ArrayList<>();
     List<Long> kbIds = new ArrayList<>(); MediaPlayer player; String playingPath;
     java.net.ServerSocket mcpServer; volatile boolean mcpRunning; static final int MCP_PORT = 8765;
     LinearLayout recCatRow, kbCatRow; long recFilterCat = -1, kbFilterCat = -1; // -1=全部 0=未分类 >0=分类id
+    Design.Palette pal; HomePage homePage; DetailPage detailPage; SearchPage searchPage; SettingsPage settingsPage; OrganizePage organizePage; int curPage = 3, prevPage = 3; // 页: 0录音 1知识库 2日历 3首页 4详情 5搜索 6设置 7本地整理
+    LinearLayout[] navCells = new LinearLayout[4]; ImageView[] navIcons = new ImageView[4]; TextView[] navLabels = new TextView[4];
+    java.util.List<Long> recMarks = new ArrayList<>(); // 录音打点（毫秒，相对录音时长）
 
     protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -38,6 +41,11 @@ public class MainActivity extends Activity {
         while (pc.moveToNext()) if ("category_id".equals(pc.getString(1))) hasCatCol = true;
         pc.close();
         if (!hasCatCol) db.execSQL("ALTER TABLE entries ADD COLUMN category_id INTEGER DEFAULT 0");
+        boolean hasMarksCol = false;
+        Cursor mp = db.rawQuery("PRAGMA table_info(entries)", null);
+        while (mp.moveToNext()) if ("marks".equals(mp.getString(1))) hasMarksCol = true;
+        mp.close();
+        if (!hasMarksCol) db.execSQL("ALTER TABLE entries ADD COLUMN marks TEXT"); // 打点标记（秒，逗号分隔）
         Cursor cc = db.rawQuery("SELECT COUNT(*) FROM categories", null);
         if (cc.moveToFirst() && cc.getLong(0) == 0)
             for (String n : new String[]{"日记","学习","工作","想法"}) ensureCategory(n);
@@ -52,102 +60,215 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2);
         buildUi(); refreshRecs(); refreshKb("");
         new Thread(() -> { Reminders.rescheduleAll(this); }).start(); // 恢复未触发提醒
-        if ("calendar".equals(getIntent().getStringExtra("open_tab"))) showPage(2);
+        int openPage = getIntent().getIntExtra("open_page", -1);
+        showPage(openPage >= 0 ? openPage
+                : "calendar".equals(getIntent().getStringExtra("open_tab")) ? 2 : 3); // 默认首页
         long openEntry = getIntent().getLongExtra("open_entry", 0);
         if (openEntry > 0) showEntry(openEntry);
         new Thread(this::extractModels).start();
     }
 
     void buildUi() {
+        pal = Design.palette(this); // 设计系统：深浅跟随系统，颜色只走 token
+        if (getWindow() != null) {
+            getWindow().setStatusBarColor(pal.bg);
+            getWindow().setNavigationBarColor(pal.surface);
+            if (Build.VERSION.SDK_INT >= 23 && !pal.dark)
+                getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        }
         LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout tabs = new LinearLayout(this);
-        Button t1 = new Button(this); t1.setText("录音"); Button t2 = new Button(this); t2.setText("知识库");
-        Button t3 = new Button(this); t3.setText("日历/提醒");
-        t1.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1)); t2.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
-        t3.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
-        tabs.addView(t1); tabs.addView(t2); tabs.addView(t3); root.addView(tabs);
+        root.setBackgroundColor(pal.bg);
         FrameLayout frame = new FrameLayout(this);
         frame.setLayoutParams(new LinearLayout.LayoutParams(-1, 0, 1)); root.addView(frame);
-        // --- recording page ---
-        pageRec = new LinearLayout(this); pageRec.setOrientation(LinearLayout.VERTICAL); pageRec.setPadding(40,40,40,40);
-        timerTv = new TextView(this); timerTv.setText("00:00"); timerTv.setTextSize(48); timerTv.setGravity(Gravity.CENTER);
-        levelTv = new TextView(this); levelTv.setText(""); levelTv.setGravity(Gravity.CENTER); levelTv.setTextColor(Color.rgb(0,150,0));
-        statusTv = new TextView(this); statusTv.setText("离线转写 · 模型内置 · 不上传"); statusTv.setGravity(Gravity.CENTER);
-        LinearLayout btns = new LinearLayout(this); btns.setGravity(Gravity.CENTER);
-        recBtn = new Button(this); recBtn.setText("● 开始录音"); recBtn.setTextSize(20);
-        pauseBtn = new Button(this); pauseBtn.setText("暂停"); pauseBtn.setEnabled(false);
-        btns.addView(recBtn); btns.addView(pauseBtn);
+        // 首页 Dashboard（模块1）；动作复用现有录音/知识库/提醒能力
+        homePage = new HomePage(this, db, new HomePage.Actions() {
+            public void onRecord() { showPage(0); if (!recording) startRec(); }
+            public void onSearch() { showPageForce(5); searchPage.open(); } // 首页搜索入口直达独立搜索页（模块4）
+            public void onOpenEntry(long id) { showEntry(id); }
+            public void onOpenReminders() { showPage(2); if (todoPage != null) todoPage.showTodos(); }
+            public void onSettings() { showPageForce(6); }
+            public void onTodaySummary() { prevPage = 3; organizePage.showToday(); showPageForce(7); }
+            public void onTodoExtract() { prevPage = 3; organizePage.showTodoExtract(); showPageForce(7); }
+            public boolean isRecording() { return recording; }
+            public String recordingLabel() {
+                long el = System.currentTimeMillis() - recStartMs - pausedAccum
+                        - (paused ? System.currentTimeMillis() - pauseStart : 0);
+                return "正在录音 " + String.format(Locale.US, "%02d:%02d", el/60000, el/1000%60) + (paused ? "（已暂停）" : "");
+            }
+            public String categoryName(long id) { return MainActivity.this.categoryName(id); }
+        });
+        frame.addView(homePage.root);
+        // 详情/整理编辑页（模块3）：全屏页，原文只读、整理稿独立
+        detailPage = new DetailPage(this, db, pal, new DetailPage.Actions() {
+            public void onBack() { showPageForce(prevPage); }
+            public void onShare(String t, long c, String b) { shareToMuse(t, c, b); }
+            public void onEmail(String t, long c, String b) { emailToMuse(t, c, b); }
+            public void onReminder(long id, String t) { editReminder(-1, id, t); }
+            public void onOrganize(long id) { prevPage = 4; organizePage.show(id); showPageForce(7); }
+            public void onOpenEntry(long id) { showEntry(id); }
+            public void onChanged() { refreshKb(searchEt.getText().toString().trim()); if (homePage != null) homePage.refresh(); if (searchPage != null) searchPage.refresh(); }
+            public String categoryName(long id) { return MainActivity.this.categoryName(id); }
+            public void pickCategory(long cur, java.util.function.LongConsumer cb) {
+                MainActivity.this.pickCategory(cur, cat -> cb.accept(cat)); }
+            public void toast(String t) { MainActivity.this.toast(t); }
+        });
+        detailPage.root.setVisibility(View.GONE);
+        frame.addView(detailPage.root);
+        // 搜索页（模块4）：独立页，FTS5 全文+历史/热门标签/筛选/高亮
+        searchPage = new SearchPage(this, db, pal, new SearchPage.Actions() {
+            public void onBack() { showPageForce(3); }
+            public void onOpenEntry(long id) { showEntry(id); }
+            public String categoryName(long id) { return MainActivity.this.categoryName(id); }
+        });
+        searchPage.root.setVisibility(View.GONE);
+        frame.addView(searchPage.root);
+        // --- recording page（模块2：沉浸式录音页，真实波形/计时/状态） ---
+        recordPage = new RecordPage(this, new RecordPage.Actions() {
+            public void onToggleRecord() { if (!recording && !transcribing) startRec(); else if (recording) stopRec(); }
+            public void onTogglePause() { togglePause(); }
+            public void onDiscard() { confirmDiscard(); }
+            public void onMark() { addMark(); }
+        });
         recList = new ListView(this);
+        recList.setLayoutParams(new LinearLayout.LayoutParams(-1, Design.dp(this, 320)));
         recCatRow = new LinearLayout(this);
         HorizontalScrollView recCatScroll = new HorizontalScrollView(this); recCatScroll.addView(recCatRow);
-        pageRec.addView(timerTv); pageRec.addView(levelTv); pageRec.addView(btns); pageRec.addView(statusTv);
-        pageRec.addView(recCatScroll); pageRec.addView(recList);
-        frame.addView(pageRec);
+        recordPage.listBox().addView(recCatScroll); recordPage.listBox().addView(recList);
+        View recEmpty = Design.emptyState(this, pal, "还没有录音。点上方大按钮，说出来就会离线转成文字入库。", null, null);
+        recordPage.listBox().addView(recEmpty); recList.setEmptyView(recEmpty);
+        recordPage.root.setVisibility(View.GONE);
+        frame.addView(recordPage.root);
         // --- knowledge base page ---
-        pageKb = new LinearLayout(this); pageKb.setOrientation(LinearLayout.VERTICAL); pageKb.setPadding(30,30,30,30);
-        searchEt = new EditText(this); searchEt.setHint("搜我学过的、知道的、关于我的一切…");
+        pageKb = new LinearLayout(this); pageKb.setOrientation(LinearLayout.VERTICAL); pageKb.setPadding(Design.dp(this,Design.PAGE_PAD),Design.dp(this,Design.PAGE_PAD),Design.dp(this,Design.PAGE_PAD),Design.dp(this,Design.PAGE_PAD)); pageKb.setBackgroundColor(pal.bg);
+        searchEt = new EditText(this); searchEt.setHint("搜我学过的、知道的、关于我的一切…"); Design.styleSearch(searchEt, pal);
         searchEt.addTextChangedListener(new TextWatcher(){ public void afterTextChanged(Editable s){ refreshKb(s.toString().trim()); }
             public void beforeTextChanged(CharSequence s,int a,int b,int c){} public void onTextChanged(CharSequence s,int a,int b,int c){} });
         LinearLayout kbBtns = new LinearLayout(this);
-        Button addBtn = new Button(this); addBtn.setText("＋ 新建条目");
-        Button expBtn = new Button(this); expBtn.setText("导出");
-        Button impBtn = new Button(this); impBtn.setText("导入");
-        Button catBtn = new Button(this); catBtn.setText("分类管理");
-        Button mcpBtn = new Button(this); mcpBtn.setText("MCP 服务");
+        Button addBtn = Design.ghostButton(this, pal, "＋ 新建条目");
+        Button expBtn = Design.ghostButton(this, pal, "导出");
+        Button impBtn = Design.ghostButton(this, pal, "导入");
+        Button catBtn = Design.ghostButton(this, pal, "分类管理");
+        Button mcpBtn = Design.ghostButton(this, pal, "MCP 服务");
         kbBtns.addView(addBtn); kbBtns.addView(catBtn); kbBtns.addView(mcpBtn); kbBtns.addView(expBtn); kbBtns.addView(impBtn);
         kbList = new ListView(this);
         kbCatRow = new LinearLayout(this);
         HorizontalScrollView kbCatScroll = new HorizontalScrollView(this); kbCatScroll.addView(kbCatRow);
         pageKb.addView(searchEt); pageKb.addView(kbCatScroll); pageKb.addView(kbBtns); pageKb.addView(kbList);
+        View kbEmpty = Design.emptyState(this, pal, "知识库还是空的。录一段话，或点「＋ 新建条目」写下第一条记忆。", null, null);
+        pageKb.addView(kbEmpty); kbList.setEmptyView(kbEmpty);
         catBtn.setOnClickListener(v -> manageCategories());
         mcpBtn.setOnClickListener(v -> mcpDialog());
         pageKb.setVisibility(View.GONE); frame.addView(pageKb);
-        // --- 日历/提醒页：上月视图，下当天列表（可切全部待提醒） ---
+        // --- 待办与提醒页（模块5）：逾期/今日/即将/已完成分组 + 日历双视图 ---
         Calendar nowCal = Calendar.getInstance();
         calYear = nowCal.get(Calendar.YEAR); calMonth = nowCal.get(Calendar.MONTH);
         calSelDay = nowCal.get(Calendar.DAY_OF_MONTH);
-        ScrollView calScroll = new ScrollView(this);
-        pageCal = new LinearLayout(this); pageCal.setOrientation(LinearLayout.VERTICAL);
-        pageCal.setPadding(30,30,30,30);
-        LinearLayout calHead = new LinearLayout(this); calHead.setGravity(Gravity.CENTER);
-        Button prevBtn = new Button(this); prevBtn.setText("◀");
-        calTitleTv = new TextView(this); calTitleTv.setTextSize(20); calTitleTv.setGravity(Gravity.CENTER);
-        calTitleTv.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
-        Button nextBtn = new Button(this); nextBtn.setText("▶");
-        Button todayBtn = new Button(this); todayBtn.setText("今天");
-        calHead.addView(prevBtn); calHead.addView(calTitleTv); calHead.addView(nextBtn); calHead.addView(todayBtn);
-        calGrid = new LinearLayout(this); calGrid.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout calBtns = new LinearLayout(this);
-        Button newRemBtn = new Button(this); newRemBtn.setText("＋ 新建提醒/日程");
-        newRemBtn.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
-        Button allRemBtn = new Button(this); allRemBtn.setText("全部待提醒");
-        allRemBtn.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
-        calBtns.addView(newRemBtn); calBtns.addView(allRemBtn);
-        calDayTv = new TextView(this); calDayTv.setTextSize(17); calDayTv.setPadding(0,20,0,10);
-        calDayList = new LinearLayout(this); calDayList.setOrientation(LinearLayout.VERTICAL);
-        remListBox = new LinearLayout(this); remListBox.setOrientation(LinearLayout.VERTICAL);
-        pageCal.addView(calHead); pageCal.addView(calGrid); pageCal.addView(calBtns);
-        pageCal.addView(calDayTv); pageCal.addView(calDayList); pageCal.addView(remListBox);
-        calScroll.addView(pageCal); calScroll.setVisibility(View.GONE); frame.addView(calScroll);
-        pageCal.setTag(calScroll);
-        prevBtn.setOnClickListener(v -> { if (--calMonth < 0) { calMonth = 11; calYear--; } refreshCalendar(); });
-        nextBtn.setOnClickListener(v -> { if (++calMonth > 11) { calMonth = 0; calYear++; } refreshCalendar(); });
-        todayBtn.setOnClickListener(v -> { Calendar c = Calendar.getInstance();
-            calYear = c.get(Calendar.YEAR); calMonth = c.get(Calendar.MONTH);
-            calSelDay = c.get(Calendar.DAY_OF_MONTH); showAllReminders = false; refreshCalendar(); });
-        newRemBtn.setOnClickListener(v -> editReminder(-1, 0, null));
-        allRemBtn.setOnClickListener(v -> { showAllReminders = !showAllReminders;
-            allRemBtn.setText(showAllReminders ? "看当天" : "全部待提醒"); refreshCalendar(); });
-        t1.setOnClickListener(v -> showPage(0));
-        t2.setOnClickListener(v -> showPage(1));
-        t3.setOnClickListener(v -> showPage(2));
-        recBtn.setOnClickListener(v -> { if (!recording) startRec(); else stopRec(); });
-        pauseBtn.setOnClickListener(v -> togglePause());
+        todoPage = new TodoPage(this, db, pal, new TodoPage.Actions() {
+            public void onEdit(long id) { editReminder(id, 0, null); }
+            public void onNew(int y, int m, int d) { calYear = y; calMonth = m; calSelDay = d; editReminder(-1, 0, null); }
+            public void onTodoLine(long entryId, String title) { editReminder(-1, entryId, title); }
+            public void onOpenEntry(long id) { showEntry(id); }
+            public void onChanged() { if (homePage != null) homePage.refresh(); }
+            public void toast(String t) { MainActivity.this.toast(t); }
+        });
+        todoPage.root.setVisibility(View.GONE);
+        frame.addView(todoPage.root);
+
+        // --- 设置 + 备份恢复页（模块6） ---
+        settingsPage = new SettingsPage(this, db, pal, recDir, new SettingsPage.Actions() {
+            public void onBack() { showPageForce(3); }
+            public void onThemeChanged() { recreateToPage(6); }
+            public void onRequestMic() { requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1); }
+            public void onRequestNotifications() {
+                if (Build.VERSION.SDK_INT >= 33)
+                    requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2); }
+            public void onOpenExactAlarmSettings() {
+                try { startActivity(new Intent("android.settings.REQUEST_SCHEDULE_EXACT_ALARM",
+                        Uri.parse("package:" + getPackageName()))); }
+                catch (Exception e) { toast("请在系统设置里手动开启"); } }
+            public void onOpenAppSettings() {
+                try { startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + getPackageName()))); }
+                catch (Exception e) { toast("打开系统设置失败"); } }
+            public void onMcp() { mcpDialog(); }
+            public boolean isMcpRunning() { return mcpRunning; }
+            public void onCreateBackup() { createBackupUi(); }
+            public void onRestoreBackup(File f) { confirmRestore(f); }
+            public void onShareBackup(File f) { shareFile(f, "application/zip", "分享备份包"); }
+            public void onPickRestoreFile() {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.setType("application/zip"); startActivityForResult(i, 8); }
+            public void onImport() {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.setType("*/*"); startActivityForResult(i, 7); }
+            public void onExport(boolean json) { exportData(json); }
+            public void toast(String t) { MainActivity.this.toast(t); }
+        });
+        settingsPage.root.setVisibility(View.GONE);
+        frame.addView(settingsPage.root);
+        // --- 本地规则整理页（模块7）：摘要/要点/待办/重要信息/标签/关联，确认才写入 ---
+        organizePage = new OrganizePage(this, db, pal, new OrganizePage.Actions() {
+            public void onBack() { showPageForce(prevPage); }
+            public void onOpenEntry(long id) { prevPage = 3; detailPage.show(id); showPageForce(4); }
+            public void onChanged() { refreshKb(searchEt.getText().toString().trim()); if (homePage != null) homePage.refresh(); }
+            public void toast(String t) { MainActivity.this.toast(t); }
+            public String categoryName(long id) { return MainActivity.this.categoryName(id); }
+        });
+        organizePage.root.setVisibility(View.GONE);
+        frame.addView(organizePage.root);
+
         addBtn.setOnClickListener(v -> editEntry(-1));
         expBtn.setOnClickListener(v -> exportKb());
         impBtn.setOnClickListener(v -> { Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT); i.setType("*/*"); startActivityForResult(i, 7); });
         recList.setOnItemClickListener((p,v,pos,id) -> recMenu(recFiles.get(pos)));
         kbList.setOnItemClickListener((p,v,pos,id) -> showEntry(kbIds.get(pos)));
+        // 底部导航：图标+标签，中央突出圆钮一键开录（调研优先级5）
+        root.addView(Design.divider(this, pal));
+        LinearLayout nav = new LinearLayout(this);
+        nav.setBackgroundColor(pal.surface);
+        nav.setGravity(Gravity.CENTER_VERTICAL);
+        nav.setPadding(Design.dp(this,8), Design.dp(this,8), Design.dp(this,8), Design.dp(this,12));
+        String[] navLabelsTxt = {"首页","知识库","日历","录音"};
+        int[] navPages = {3,1,2,0};
+        int[] navIconRes = {R.drawable.ic_home, R.drawable.ic_book, R.drawable.ic_calendar, R.drawable.ic_list};
+        for (int i = 0; i < 4; i++) {
+            if (i == 2) { // 中央录音圆钮
+                ImageButton mic = new ImageButton(this);
+                mic.setImageResource(R.drawable.ic_mic);
+                mic.setColorFilter(pal.onBrand);
+                android.graphics.drawable.GradientDrawable circ = new android.graphics.drawable.GradientDrawable();
+                circ.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+                circ.setColor(pal.brand);
+                mic.setBackground(circ);
+                mic.setPadding(Design.dp(this,16), Design.dp(this,16), Design.dp(this,16), Design.dp(this,16));
+                LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(Design.dp(this,64), Design.dp(this,64));
+                mlp.setMargins(Design.dp(this,8), 0, Design.dp(this,8), 0);
+                mic.setLayoutParams(mlp);
+                mic.setContentDescription("一键开始录音");
+                Design.pressable(mic, pal);
+                mic.setOnClickListener(v -> { showPage(0); if (!recording && !transcribing) startRec(); });
+                nav.addView(mic);
+            }
+            LinearLayout cell = new LinearLayout(this);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setGravity(Gravity.CENTER);
+            cell.setPadding(0, Design.dp(this,6), 0, Design.dp(this,6));
+            cell.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
+            ImageView icon = new ImageView(this);
+            icon.setImageResource(navIconRes[i]);
+            icon.setLayoutParams(new LinearLayout.LayoutParams(Design.dp(this,24), Design.dp(this,24)));
+            cell.addView(icon);
+            TextView lab = Design.text(this, pal, navLabelsTxt[i], 12, pal.text2, false);
+            lab.setGravity(Gravity.CENTER);
+            cell.addView(lab);
+            final int pg = navPages[i];
+            cell.setContentDescription(navLabelsTxt[i]);
+            Design.pressable(cell, pal);
+            cell.setOnClickListener(v -> showPage(pg));
+            navCells[i] = cell; navIcons[i] = icon; navLabels[i] = lab;
+            nav.addView(cell);
+        }
+        root.addView(nav);
         setContentView(root);
     }
 
@@ -159,28 +280,46 @@ public class MainActivity extends Activity {
             if (f.exists() && f.length() > 1000) continue;
             try (InputStream in = getAssets().open(name); FileOutputStream out = new FileOutputStream(f)) {
                 byte[] buf = new byte[65536]; int n; while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-            } catch (IOException e) { ui.post(() -> statusTv.setText("模型解压失败: " + name)); }
+            } catch (IOException e) { ui.post(() -> recordPage.showError("模型解压失败: " + name)); }
         }
     }
 
     // ---------- recording ----------
     void startRec() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            recordPage.showError("没有麦克风权限，无法录音。请在系统设置里允许「记得」使用麦克风。");
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+            return;
+        }
+        if (recDir.getUsableSpace() < 50L * 1024 * 1024) {
+            recordPage.showError("存储空间不足（剩余不到 50MB），先清理空间再录音。");
+            return;
+        }
         int sr = 16000, min = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        if (min <= 0) { recordPage.showError("麦克风初始化失败（设备不支持 16kHz 录音）"); return; }
         recorder = new AudioRecord(MediaRecorder.AudioSource.MIC, sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, 64000));
-        if (recorder.getState() != AudioRecord.STATE_INITIALIZED) { toast("麦克风初始化失败"); return; }
-        pcmBuf = new ByteArrayOutputStream(); recording = true; paused = false; pausedAccum = 0;
+        if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
+            recorder.release(); recorder = null;
+            recordPage.showError("麦克风初始化失败，可能被其他应用占用。");
+            return;
+        }
+        pcmBuf = new ByteArrayOutputStream(); recording = true; paused = false; pausedAccum = 0; recMarks.clear(); recordPage.showMarks(recMarks);
         recStartMs = System.currentTimeMillis();
         recorder.startRecording();
-        recBtn.setText("■ 停止并转写"); pauseBtn.setEnabled(true); pauseBtn.setText("暂停");
+        recordPage.clearWave(); recordPage.setTimer(0); recordPage.showRecording(false);
         recThread = new Thread(() -> {
             byte[] buf = new byte[3200];
             while (recording) {
                 int n = recorder.read(buf, 0, buf.length);
+                if (n < 0) { // 异常中断：如实报错并停录，已录部分保留转写
+                    ui.post(() -> { recordPage.showError("录音被中断（错误码 " + n + "），已录部分将保存转写。"); if (recording) stopRec(); });
+                    break;
+                }
                 if (n > 0 && !paused) {
                     synchronized (pcmBuf) { pcmBuf.write(buf, 0, n); }
                     int peak = 0; for (int i = 0; i + 1 < n; i += 2) { int s = Math.abs((short)(buf[i] | (buf[i+1] << 8))); if (s > peak) peak = s; }
-                    int bars = Math.min(30, peak * 30 / 32768);
-                    ui.post(() -> { StringBuilder sb = new StringBuilder(); for (int i=0;i<bars;i++) sb.append('▮'); levelTv.setText(sb.toString()); });
+                    float level = peak / 32768f; // 真实采样峰值，波形据此绘制
+                    ui.post(() -> recordPage.pushLevel(level));
                 }
             }
         }); recThread.start();
@@ -189,23 +328,53 @@ public class MainActivity extends Activity {
     void tick() {
         if (!recording) return;
         long el = System.currentTimeMillis() - recStartMs - pausedAccum - (paused ? System.currentTimeMillis() - pauseStart : 0);
-        timerTv.setText(String.format(Locale.US, "%02d:%02d", el/60000, el/1000%60));
+        recordPage.setTimer(el);
         ui.postDelayed(this::tick, 200);
     }
+    void addMark() {
+        if (!recording || paused) return;
+        long el = System.currentTimeMillis() - recStartMs - pausedAccum;
+        recMarks.add(el);
+        recordPage.showMarks(recMarks);
+        toast("已打点 " + String.format(Locale.US, "%02d:%02d", el/60000, el/1000%60));
+    }
     void togglePause() {
-        if (!paused) { paused = true; pauseStart = System.currentTimeMillis(); pauseBtn.setText("继续"); }
-        else { paused = false; pausedAccum += System.currentTimeMillis() - pauseStart; pauseBtn.setText("暂停"); }
+        if (!recording) return;
+        if (!paused) { paused = true; pauseStart = System.currentTimeMillis(); }
+        else { paused = false; pausedAccum += System.currentTimeMillis() - pauseStart; }
+        recordPage.showRecording(paused);
+    }
+    void confirmDiscard() {
+        if (!recording) return;
+        new AlertDialog.Builder(this).setTitle("放弃这次录音？")
+            .setMessage("已录内容不会保存、不会转写。")
+            .setPositiveButton("放弃", (d, w) -> discardRec())
+            .setNegativeButton("继续录音", null).show();
+    }
+    void discardRec() {
+        recording = false; paused = false;
+        try { recThread.join(1000); } catch (Exception ignored) {}
+        if (recorder != null) { try { recorder.stop(); } catch (Exception ignored) {} recorder.release(); recorder = null; }
+        synchronized (pcmBuf) { pcmBuf.reset(); }
+        recordPage.setTimer(0); recordPage.clearWave();
+        recordPage.showIdle("已放弃这次录音");
     }
     void stopRec() {
-        recording = false; recBtn.setText("● 开始录音"); pauseBtn.setEnabled(false);
+        recording = false; paused = false;
         try { recThread.join(1000); } catch (Exception ignored) {}
         recorder.stop(); recorder.release(); recorder = null;
         byte[] pcm; synchronized (pcmBuf) { pcm = pcmBuf.toByteArray(); }
-        if (pcm.length < 16000) { toast("录音太短"); return; }
+        if (pcm.length < 16000) { recordPage.showIdle("准备好了"); recordPage.showError("录音太短（不到 0.5 秒），没有保存。"); return; }
         String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
         File wav = new File(recDir, stamp + ".wav");
-        try { writeWav(wav, pcm); } catch (IOException e) { toast("保存失败"); return; }
-        refreshRecs(); statusTv.setText("转写中…（离线）");
+        try { writeWav(wav, pcm); } catch (IOException e) { recordPage.showIdle("准备好了"); recordPage.showError("保存录音失败，可能是存储空间不足。"); return; }
+        refreshRecs();
+        if (!getSharedPreferences("settings", MODE_PRIVATE).getBoolean("auto_transcribe", true)) {
+            recordPage.showIdle("已保存录音（自动转写已关，可在列表手动转写）");
+            toast("录音已保存，未自动转写");
+            return;
+        }
+        transcribing = true; recordPage.showTranscribing();
         new Thread(() -> {
             float[] floats = new float[pcm.length / 2];
             for (int i = 0; i < floats.length; i++) floats[i] = (short)(pcm[2*i] | (pcm[2*i+1] << 8)) / 32768f;
@@ -216,9 +385,12 @@ public class MainActivity extends Activity {
             cv.put("title", "录音 " + new SimpleDateFormat("MM-dd HH:mm", Locale.US).format(new Date(now)));
             cv.put("body", text); cv.put("tags", "录音"); cv.put("created", now); cv.put("updated", now); cv.put("audio", wav.getAbsolutePath());
             cv.put("category_id", recCategory(wav.getAbsolutePath()));
+            if (!recMarks.isEmpty()) { StringBuilder mb = new StringBuilder();
+                for (int i = 0; i < recMarks.size(); i++) { if (i > 0) mb.append(","); mb.append(recMarks.get(i) / 1000); }
+                cv.put("marks", mb.toString()); }
             db.insert("entries", null, cv);
             String title = cv.getAsString("title");
-            ui.post(() -> { statusTv.setText("转写完成，已存入知识库"); refreshKb(""); toast("已转写并入库");
+            ui.post(() -> { transcribing = false; recordPage.showIdle("准备好了"); recordPage.showResult(text); refreshKb(""); if (curPage==3) homePage.refresh(); toast("已转写并入库");
                 promptSendToMuse(title, now, text); });
         }).start();
     }
@@ -270,7 +442,7 @@ public class MainActivity extends Activity {
             player.setOnCompletionListener(mp -> { mp.release(); player = null; }); } catch (IOException e) { toast("播放失败"); }
     }
     void retranscribe(File f) {
-        statusTv.setText("转写中…（离线）");
+        transcribing = true; recordPage.showTranscribing();
         new Thread(() -> {
             try {
                 byte[] all = readAll(new FileInputStream(f)); int off = 44;
@@ -283,9 +455,9 @@ public class MainActivity extends Activity {
                 cv.put("created",now); cv.put("updated",now); cv.put("audio",f.getAbsolutePath()); cv.put("category_id", recCategory(f.getAbsolutePath()));
                 db.insert("entries",null,cv);
                 String title = cv.getAsString("title");
-                ui.post(() -> { statusTv.setText("转写完成，已存入知识库"); refreshKb("");
+                ui.post(() -> { transcribing = false; recordPage.showIdle("准备好了"); recordPage.showResult(text); refreshKb("");
                     promptSendToMuse(title, now, text); });
-            } catch (IOException e) { ui.post(() -> toast("读取录音失败")); }
+            } catch (IOException e) { ui.post(() -> { transcribing = false; recordPage.showIdle("准备好了"); recordPage.showError("读取录音失败"); }); }
         }).start();
     }
 
@@ -303,8 +475,10 @@ public class MainActivity extends Activity {
                     for (int i = 0; i < ftsIds.size(); i++) { if (i > 0) sql.append(","); sql.append("?"); args.add(String.valueOf(ftsIds.get(i))); }
                     sql.append(")"); }
             } else { String like = "%" + q + "%";
-                sql.append(" AND (title LIKE ? OR body LIKE ? OR tags LIKE ?)");
-                args.add(like); args.add(like); args.add(like); } }
+                sql.append(" AND (title LIKE ? OR body LIKE ? OR tags LIKE ?"
+                        + " OR EXISTS (SELECT 1 FROM transcripts t WHERE t.entry_id=entries.id AND t.raw_text LIKE ?)"
+                        + " OR EXISTS (SELECT 1 FROM edited_notes n WHERE n.entry_id=entries.id AND n.content LIKE ?))");
+                for (int i = 0; i < 5; i++) args.add(like); } }
         sql.append(" ORDER BY updated DESC");
         Cursor c = db.rawQuery(sql.toString(), args.toArray(new String[0]));
         SimpleDateFormat df = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
@@ -318,103 +492,141 @@ public class MainActivity extends Activity {
         if (kbCatRow != null) buildCatRow(kbCatRow, false);
     }
     void showEntry(long id) {
-        Cursor c = db.rawQuery("SELECT title,body,tags,created,IFNULL(category_id,0) FROM entries WHERE id=?", new String[]{String.valueOf(id)});
-        if (!c.moveToFirst()) { c.close(); return; }
-        String title=c.getString(0), body=c.getString(1), tags=c.getString(2); long created=c.getLong(3); long catId=c.getLong(4); c.close();
-        TextView tv = new TextView(this); tv.setText(body); tv.setTextSize(17); tv.setPadding(40,30,40,30); tv.setTextIsSelectable(true);
-        ScrollView sv = new ScrollView(this); sv.addView(tv);
-        LinearLayout box = new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout museBtns = new LinearLayout(this); museBtns.setPadding(30,10,30,10);
-        Button sendBtn = new Button(this); sendBtn.setText("发给 Muse");
-        sendBtn.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
-        Button mailBtn = new Button(this); mailBtn.setText("发邮件给 Muse");
-        mailBtn.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
-        museBtns.addView(sendBtn); museBtns.addView(mailBtn);
-        Button remBtn = new Button(this); remBtn.setText("⏰ 给这条设提醒");
-        box.addView(sv); box.addView(museBtns); box.addView(remBtn);
-        AlertDialog dlg = new AlertDialog.Builder(this).setTitle(title + "  [" + categoryName(catId) + " · " + tags + "]").setView(box)
-            .setPositiveButton("复制", (d,w) -> { android.content.ClipboardManager cm=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
-                cm.setPrimaryClip(ClipData.newPlainText("kb", body)); toast("已复制"); })
-            .setNeutralButton("编辑", (d,w) -> editEntry(id))
-            .setNegativeButton("关闭", null).create();
-        sendBtn.setOnClickListener(v -> { dlg.dismiss(); shareToMuse(title, created, body); });
-        mailBtn.setOnClickListener(v -> { dlg.dismiss(); emailToMuse(title, created, body); });
-        remBtn.setOnClickListener(v -> { dlg.dismiss(); editReminder(-1, id, title); });
-        dlg.show();
+        if (curPage != 4) prevPage = curPage;
+        detailPage.show(id);
+        showPageForce(4);
     }
     void editEntry(long id) {
-        LinearLayout form = new LinearLayout(this); form.setOrientation(LinearLayout.VERTICAL); form.setPadding(40,20,40,20);
-        EditText titleEt = new EditText(this); titleEt.setHint("标题");
-        EditText tagsEt = new EditText(this); tagsEt.setHint("标签（空格分隔，如：茶 创业）");
-        EditText bodyEt = new EditText(this); bodyEt.setHint("正文"); bodyEt.setMinLines(6); bodyEt.setGravity(Gravity.TOP);
-        final long[] selCat = { kbFilterCat > 0 ? kbFilterCat : 0 };
-        if (id >= 0) { Cursor c = db.rawQuery("SELECT title,body,tags,IFNULL(category_id,0) FROM entries WHERE id=?", new String[]{String.valueOf(id)});
-            if (c.moveToFirst()) { titleEt.setText(c.getString(0)); bodyEt.setText(c.getString(1)); tagsEt.setText(c.getString(2)); selCat[0]=c.getLong(3); } c.close(); }
-        Button catPickBtn = new Button(this);
-        catPickBtn.setText("分类：" + categoryName(selCat[0]) + "（点选）");
-        catPickBtn.setOnClickListener(v -> pickCategory(selCat[0], cat -> { selCat[0]=cat;
-            catPickBtn.setText("分类：" + categoryName(cat) + "（点选）"); }));
-        form.addView(titleEt); form.addView(catPickBtn); form.addView(tagsEt); form.addView(bodyEt);
-        AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle(id>=0?"编辑条目":"新建条目").setView(form)
-            .setPositiveButton("保存", (d,w) -> {
-                ContentValues cv = new ContentValues(); long now = System.currentTimeMillis();
-                cv.put("title", titleEt.getText().toString().trim().isEmpty() ? "无题" : titleEt.getText().toString().trim());
-                cv.put("body", bodyEt.getText().toString()); cv.put("tags", tagsEt.getText().toString().trim()); cv.put("updated", now); cv.put("category_id", selCat[0]);
-                if (id >= 0) db.update("entries", cv, "id=?", new String[]{String.valueOf(id)});
-                else { cv.put("created", now); db.insert("entries", null, cv); }
-                refreshKb(searchEt.getText().toString().trim());
-            }).setNegativeButton("取消", null);
-        if (id >= 0) b.setNeutralButton("删除", (d,w) -> new AlertDialog.Builder(this).setMessage("删除这条知识？")
-            .setPositiveButton("删除",(x,y)->{ db.delete("entries","id=?",new String[]{String.valueOf(id)}); refreshKb(""); })
-            .setNegativeButton("取消",null).show());
-        b.show();
+        if (curPage != 4) prevPage = curPage;
+        detailPage.showEdit(id);
+        showPageForce(4);
     }
-    void exportKb() {
-        try {
-            JSONArray arr = new JSONArray(); StringBuilder md = new StringBuilder("# 我的知识库\n\n");
-            Cursor c = db.rawQuery("SELECT title,body,tags,created,IFNULL(category_id,0) FROM entries ORDER BY created", null);
-            SimpleDateFormat df = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
-            while (c.moveToNext()) { JSONObject o = new JSONObject();
-                o.put("title",c.getString(0)); o.put("body",c.getString(1)); o.put("tags",c.getString(2)); o.put("created",c.getLong(3)); o.put("category",categoryName(c.getLong(4)));
-                arr.put(o);
-                md.append("## ").append(c.getString(0)).append("\n\n- 时间: ").append(df.format(new Date(c.getLong(3))))
-                  .append("\n- 分类: ").append(categoryName(c.getLong(4)))
-                  .append("\n- 标签: ").append(c.getString(2)).append("\n\n").append(c.getString(1)).append("\n\n---\n\n"); }
-            c.close();
-            File dir = new File(getExternalFilesDir(null), "export"); dir.mkdirs();
-            JSONObject exportRoot = new JSONObject();
-            exportRoot.put("schema_version", MemoryDb.SCHEMA_VERSION);
-            exportRoot.put("exported_at", System.currentTimeMillis());
-            exportRoot.put("entries", arr);
-            writeFile(new File(dir,"knowledge.json"), exportRoot.toString(2));
-            File mdFile = new File(dir,"knowledge.md"); writeFile(mdFile, md.toString());
-            toast("已导出 " + arr.length() + " 条，可在分享面板选 Muse 或邮件");
-            shareFile(mdFile, "text/markdown", "导出知识库（可选 Muse / 邮件）");
-        } catch (Exception e) { toast("导出失败: " + e.getMessage()); }
+    void exportKb() { exportData(false); }
+    /** 导出开放格式（模块6）：JSON 带 schema_version 全量，或 Markdown 阅读版。 */
+    void exportData(boolean json) {
+        new Thread(() -> {
+            try {
+                File dir = new File(getExternalFilesDir(null), "export"); dir.mkdirs();
+                File f;
+                if (json) {
+                    f = new File(dir, "knowledge.json");
+                    writeFile(f, BackupManager.buildExportJson(db).toString(2));
+                } else {
+                    f = new File(dir, "knowledge.md");
+                    writeFile(f, BackupManager.buildMarkdown(db));
+                }
+                MemoryDb.audit(db, "user", json ? "export_json" : "export_markdown", f.getName(), "ok");
+                ui.post(() -> { toast("已导出，可在分享面板选 Muse 或邮件");
+                    shareFile(f, json ? "application/json" : "text/markdown", "导出记忆库（可选 Muse / 邮件）"); });
+            } catch (Exception e) { ui.post(() -> toast("导出失败: " + e.getMessage())); }
+        }).start();
     }
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        if (req != 7 || res != RESULT_OK || data == null || data.getData() == null) return;
+        if (res != RESULT_OK || data == null || data.getData() == null) return;
+        if (req == 8) { // 从文件恢复：先拷到缓存再走校验/确认流程
+            Uri uri = data.getData();
+            new Thread(() -> {
+                try {
+                    File tmp = new File(getCacheDir(), "restore-pick-" + System.currentTimeMillis() + ".zip");
+                    try (InputStream in = getContentResolver().openInputStream(uri);
+                         FileOutputStream out = new FileOutputStream(tmp)) {
+                        byte[] buf = new byte[65536]; int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    }
+                    ui.post(() -> confirmRestore(tmp));
+                } catch (Exception e) { ui.post(() -> toast("读取备份文件失败: " + e.getMessage())); }
+            }).start();
+            return;
+        }
+        if (req != 7) return;
+        Uri uri = data.getData();
+        ProgressDialog pd = progressDialog("正在导入…");
         new Thread(() -> {
-            try (InputStream in = getContentResolver().openInputStream(data.getData())) {
-                String s = new String(readAll(in), "UTF-8"); int count = 0;
-                if (s.trim().startsWith("[") || s.trim().startsWith("{")) {
-                    JSONArray arr = s.trim().startsWith("[") ? new JSONArray(s)
-                            : new JSONObject(s).optJSONArray("entries");
-                    if (arr == null) arr = new JSONArray();
-                    for (int i=0;i<arr.length();i++){ JSONObject o=arr.getJSONObject(i); ContentValues cv=new ContentValues();
-                        long now=System.currentTimeMillis();
-                        cv.put("title",o.optString("title","无题")); cv.put("body",o.optString("body",""));
-                        cv.put("tags",o.optString("tags","导入")); cv.put("created",o.optLong("created",now)); cv.put("updated",now);
-                        String catName = o.optString("category","").trim();
-                        cv.put("category_id", (catName.isEmpty() || catName.equals("未分类")) ? 0 : ensureCategory(catName));
-                        db.insert("entries",null,cv); count++; } }
-                else { ContentValues cv=new ContentValues(); long now=System.currentTimeMillis();
-                    cv.put("title","导入文本 "+new SimpleDateFormat("MM-dd HH:mm",Locale.US).format(new Date(now)));
-                    cv.put("body",s); cv.put("tags","导入"); cv.put("created",now); cv.put("updated",now);
-                    db.insert("entries",null,cv); count=1; }
-                int fc = count; ui.post(() -> { toast("导入 " + fc + " 条"); refreshKb(""); });
-            } catch (Exception e) { ui.post(() -> toast("导入失败")); }
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                String text = new String(readAll(in), "UTF-8");
+                BackupManager.ImportResult r = BackupManager.importData(db, text, recDir);
+                Reminders.rescheduleAll(this);
+                ui.post(() -> { pd.dismiss(); toast("导入完成：" + r.summary());
+                    refreshKb(""); if (homePage != null) homePage.refresh();
+                    if (settingsPage != null && curPage == 6) settingsPage.refresh(); });
+            } catch (Exception e) {
+                ui.post(() -> { pd.dismiss(); toast("导入失败（已回滚，旧数据未动）: " + e.getMessage()); });
+            }
+        }).start();
+    }
+    ProgressDialog progressDialog(String title) {
+        ProgressDialog pd = new ProgressDialog(this);
+        pd.setTitle(title);
+        pd.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+        pd.setMax(100); pd.setCancelable(false);
+        pd.show();
+        return pd;
+    }
+    void recreateToPage(int page) {
+        Intent i = new Intent(this, MainActivity.class);
+        i.putExtra("open_page", page);
+        finish();
+        startActivity(i);
+    }
+    // ---------- 备份与恢复（模块6） ----------
+    void createBackupUi() {
+        if (recording || transcribing) { toast("录音/转写中，先结束再备份"); return; }
+        ProgressDialog pd = progressDialog("正在创建备份…");
+        new Thread(() -> {
+            try {
+                BackupManager.BackupInfo info = BackupManager.createBackup(this, db, recDir,
+                        (stage, pct) -> ui.post(() -> { pd.setMessage(stage); pd.setProgress(pct); }));
+                ui.post(() -> { pd.dismiss();
+                    if (settingsPage != null) settingsPage.refresh();
+                    new AlertDialog.Builder(this).setTitle("备份完成")
+                        .setMessage(info.file.getName() + "\n" + info.summary()
+                                + "\n\n建议分享一份到电脑/云盘，手机丢了也能恢复。")
+                        .setPositiveButton("分享备份包", (d, w) -> shareFile(info.file, "application/zip", "分享备份包"))
+                        .setNegativeButton("就放手机里", null).show(); });
+            } catch (Exception e) {
+                ui.post(() -> { pd.dismiss(); toast("备份失败: " + e.getMessage()); });
+            }
+        }).start();
+    }
+    void confirmRestore(File f) {
+        if (recording || transcribing) { toast("录音/转写中，先结束再恢复"); return; }
+        ProgressDialog pd = progressDialog("正在校验备份…");
+        new Thread(() -> {
+            try {
+                BackupManager.BackupInfo info = BackupManager.verify(f,
+                        (stage, pct) -> ui.post(() -> { pd.setMessage(stage); pd.setProgress(pct); }));
+                ui.post(() -> { pd.dismiss();
+                    new AlertDialog.Builder(this).setTitle("恢复这个备份？")
+                        .setMessage(info.file.getName() + "\n" + info.summary()
+                                + "\n\n恢复会用备份内容替换当前全部记忆、录音与提醒。"
+                                + "恢复前自动留回滚副本，失败自动还原。")
+                        .setPositiveButton("确认恢复", (d, w) -> doRestore(f))
+                        .setNegativeButton("取消", null).show(); });
+            } catch (Exception e) {
+                ui.post(() -> { pd.dismiss();
+                    new AlertDialog.Builder(this).setTitle("备份校验未通过")
+                        .setMessage(e.getMessage() + "\n\n现有数据未做任何改动。")
+                        .setPositiveButton("知道了", null).show(); });
+            }
+        }).start();
+    }
+    void doRestore(File f) {
+        ProgressDialog pd = progressDialog("正在恢复…");
+        stopMcp();
+        new Thread(() -> {
+            try {
+                db.close(); // 替换库文件前必须关闭，恢复后重建界面重新打开
+                BackupManager.restoreFiles(this, f, recDir,
+                        (stage, pct) -> ui.post(() -> { pd.setMessage(stage); pd.setProgress(pct); }));
+                ui.post(() -> { pd.dismiss(); toast("恢复完成，正在重新打开");
+                    recreateToPage(6); });
+            } catch (Exception e) {
+                ui.post(() -> { pd.dismiss();
+                    new AlertDialog.Builder(this).setTitle("恢复失败")
+                        .setMessage(e.getMessage() + "\n\n已尝试回滚到恢复前状态，点确定重新打开确认。")
+                        .setPositiveButton("重新打开", (d, w) -> recreateToPage(6)).show(); });
+            }
         }).start();
     }
 
@@ -550,144 +762,54 @@ public class MainActivity extends Activity {
 
     // ---------- 日历 / 提醒（全部在本软件内，不连别的） ----------
     void showPage(int p) {
-        pageRec.setVisibility(p == 0 ? View.VISIBLE : View.GONE);
+        if (recording && p != 0 && curPage == 0) { // 录音中离开：退出确认
+            new AlertDialog.Builder(this).setTitle("正在录音")
+                .setMessage("离开录音页不会停止录音，录音会继续。确定离开？")
+                .setPositiveButton("离开", (d, w) -> showPageForce(p))
+                .setNegativeButton("留在录音页", null).show();
+            return;
+        }
+        showPageForce(p);
+    }
+    public void onBackPressed() {
+        if (recording) { confirmDiscard(); return; } // 录音中返回=退出确认
+        if (curPage == 4) { detailPage.stopPlayer(); showPageForce(prevPage); return; }
+        if (curPage == 5) { showPageForce(3); return; }
+        if (curPage == 6) { showPageForce(3); return; }
+        if (curPage == 7) { showPageForce(prevPage); return; }
+        if (curPage != 3) { showPage(3); return; }
+        super.onBackPressed();
+    }
+    void showPageForce(int p) {
+        curPage = p;
+        recordPage.root.setVisibility(p == 0 ? View.VISIBLE : View.GONE);
         pageKb.setVisibility(p == 1 ? View.VISIBLE : View.GONE);
-        ((View) pageCal.getTag()).setVisibility(p == 2 ? View.VISIBLE : View.GONE);
+        if (todoPage != null) todoPage.root.setVisibility(p == 2 ? View.VISIBLE : View.GONE);
+        if (homePage != null) homePage.root.setVisibility(p == 3 ? View.VISIBLE : View.GONE);
+        if (detailPage != null) { detailPage.root.setVisibility(p == 4 ? View.VISIBLE : View.GONE); if (p != 4) detailPage.stopPlayer(); }
+        if (searchPage != null) searchPage.root.setVisibility(p == 5 ? View.VISIBLE : View.GONE);
+        if (settingsPage != null) settingsPage.root.setVisibility(p == 6 ? View.VISIBLE : View.GONE);
+        if (organizePage != null) organizePage.root.setVisibility(p == 7 ? View.VISIBLE : View.GONE);
+        View cur = p == 0 ? recordPage.root : p == 1 ? pageKb : p == 2 ? todoPage.root : p == 4 ? detailPage.root : p == 5 ? searchPage.root : p == 6 ? settingsPage.root : p == 7 ? organizePage.root : homePage.root;
+        Design.pageIn(cur);
+        // 底部导航选中态：品牌胶囊底 + 青绿图标/文字，其余灰阶
+        int[] navPages = {3,1,2,0};
+        for (int i = 0; i < navCells.length; i++) {
+            if (navCells[i] == null) continue;
+            boolean sel = navPages[i] == p;
+            navCells[i].setBackground(sel ? Design.rounded(pal.brandSoft, Design.RADIUS_PILL, this) : null);
+            navIcons[i].setColorFilter(sel ? pal.brand : pal.text2);
+            navLabels[i].setTextColor(sel ? pal.brand : pal.text2);
+        }
         if (p == 1) refreshKb(searchEt.getText().toString().trim());
         if (p == 2) refreshCalendar();
+        if (p == 3 && homePage != null) homePage.refresh();
+        if (p == 6 && settingsPage != null) settingsPage.refresh();
     }
     long dayStart(int y, int m, int d) {
         Calendar c = Calendar.getInstance(); c.clear(); c.set(y, m, d); return c.getTimeInMillis();
     }
-    void refreshCalendar() {
-        if (calGrid == null) return;
-        calTitleTv.setText(calYear + " 年 " + (calMonth + 1) + " 月");
-        // 本月每天的提醒/日程数（未完成；重复提醒按其下一次触发日计）
-        Map<Integer,Integer> marks = new HashMap<>();
-        long mStart = dayStart(calYear, calMonth, 1);
-        long mEnd = calMonth == 11 ? dayStart(calYear + 1, 0, 1) : dayStart(calYear, calMonth + 1, 1);
-        Cursor mc = db.rawQuery("SELECT trigger_at FROM reminders WHERE done=0 AND trigger_at>=? AND trigger_at<?",
-                new String[]{String.valueOf(mStart), String.valueOf(mEnd)});
-        while (mc.moveToNext()) { Calendar c = Calendar.getInstance();
-            c.setTimeInMillis(mc.getLong(0));
-            int d = c.get(Calendar.DAY_OF_MONTH);
-            marks.put(d, marks.containsKey(d) ? marks.get(d) + 1 : 1); }
-        mc.close();
-        calGrid.removeAllViews();
-        LinearLayout weekHead = new LinearLayout(this);
-        for (String w : new String[]{"日","一","二","三","四","五","六"}) {
-            TextView tv = new TextView(this); tv.setText(w); tv.setGravity(Gravity.CENTER);
-            tv.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1)); weekHead.addView(tv); }
-        calGrid.addView(weekHead);
-        Calendar first = Calendar.getInstance(); first.clear(); first.set(calYear, calMonth, 1);
-        int lead = first.get(Calendar.DAY_OF_WEEK) - 1;
-        int days = first.getActualMaximum(Calendar.DAY_OF_MONTH);
-        Calendar today = Calendar.getInstance();
-        LinearLayout row = null;
-        for (int i = 0; i < lead + days; i++) {
-            if (i % 7 == 0) { row = new LinearLayout(this); calGrid.addView(row); }
-            Button cell = new Button(this);
-            cell.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
-            cell.setPadding(0, 12, 0, 12);
-            if (i < lead) { cell.setText(""); cell.setEnabled(false); }
-            else {
-                int d = i - lead + 1;
-                boolean isToday = today.get(Calendar.YEAR) == calYear
-                        && today.get(Calendar.MONTH) == calMonth && today.get(Calendar.DAY_OF_MONTH) == d;
-                int n = marks.containsKey(d) ? marks.get(d) : 0;
-                cell.setText(d + (n > 0 ? "\n●" + n : "") + (isToday ? "\n今" : ""));
-                if (d == calSelDay) cell.setBackgroundColor(Color.rgb(187,222,251));
-                final int fd = d;
-                cell.setOnClickListener(v -> { calSelDay = fd; showAllReminders = false; refreshCalendar(); });
-            }
-            row.addView(cell);
-        }
-        // 列表区：当天 或 全部待提醒（含已完成区在全部模式底部）
-        calDayList.removeAllViews(); remListBox.removeAllViews();
-        if (showAllReminders) {
-            calDayTv.setText("全部待提醒");
-            fillReminderRows(calDayList,
-                    "SELECT id,title,note,trigger_at,repeat_type,remind,done,entry_id FROM reminders"
-                    + " WHERE done=0 ORDER BY trigger_at", null, true);
-            TextView doneTv = new TextView(this); doneTv.setText("已完成"); doneTv.setTextSize(17);
-            doneTv.setPadding(0,20,0,10); remListBox.addView(doneTv);
-            fillReminderRows(remListBox,
-                    "SELECT id,title,note,trigger_at,repeat_type,remind,done,entry_id FROM reminders"
-                    + " WHERE done=1 ORDER BY trigger_at DESC LIMIT 50", null, true);
-        } else {
-            long ds = dayStart(calYear, calMonth, calSelDay), de = ds + 86400000L;
-            calDayTv.setText(calYear + "-" + (calMonth+1) + "-" + calSelDay + " 的提醒/日程（点条目操作）");
-            int n = fillReminderRows(calDayList,
-                    "SELECT id,title,note,trigger_at,repeat_type,remind,done,entry_id FROM reminders"
-                    + " WHERE trigger_at>=? AND trigger_at<? ORDER BY trigger_at",
-                    new String[]{String.valueOf(ds), String.valueOf(de)}, false);
-            if (n == 0) { TextView tv = new TextView(this);
-                tv.setText("这天没有安排，点「＋ 新建提醒/日程」加一个"); calDayList.addView(tv); }
-        }
-    }
-    int fillReminderRows(LinearLayout box, String sql, String[] args, boolean showDate) {
-        Cursor c = db.rawQuery(sql, args); int count = 0;
-        SimpleDateFormat tf = new SimpleDateFormat(showDate ? "MM-dd HH:mm" : "HH:mm", Locale.US);
-        while (c.moveToNext()) {
-            count++;
-            final long id = c.getLong(0); String title = c.getString(1), note = c.getString(2);
-            long t = c.getLong(3); int rep = c.getInt(4);
-            boolean remind = c.getInt(5) == 1, done = c.getInt(6) == 1; long entryId = c.getLong(7);
-            Button rowBtn = new Button(this); rowBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            rowBtn.setText((done ? "✓ " : remind ? "⏰ " : "📌 ") + tf.format(new Date(t)) + "  " + title
-                    + (rep != 0 ? "（" + Reminders.repeatName(rep) + "）" : "")
-                    + (entryId > 0 ? "  [关联条目]" : "")
-                    + (note == null || note.isEmpty() ? "" : "\n" + note));
-            rowBtn.setOnClickListener(v -> reminderMenu(id));
-            box.addView(rowBtn);
-        }
-        c.close(); return count;
-    }
-    void reminderMenu(long id) {
-        Cursor c = db.rawQuery("SELECT title,done,entry_id FROM reminders WHERE id=?",
-                new String[]{String.valueOf(id)});
-        if (!c.moveToFirst()) { c.close(); return; }
-        String title = c.getString(0); boolean done = c.getInt(1) == 1; long entryId = c.getLong(2); c.close();
-        List<String> items = new ArrayList<>(Arrays.asList("编辑",
-                done ? "恢复为待提醒" : "标记完成", "延后10分钟"));
-        if (entryId > 0) items.add("看关联条目");
-        items.add("删除");
-        new AlertDialog.Builder(this).setTitle(title)
-            .setItems(items.toArray(new String[0]), (d,w) -> {
-                String pick = items.get(w);
-                if (pick.equals("编辑")) editReminder(id, 0, null);
-                else if (pick.equals("标记完成") || pick.equals("恢复为待提醒")) {
-                    ContentValues cv = new ContentValues();
-                    cv.put("done", done ? 0 : 1); cv.put("updated", System.currentTimeMillis());
-                    db.update("reminders", cv, "id=?", new String[]{String.valueOf(id)});
-                    if (!done) Reminders.cancel(this, id); else rescheduleOne(id);
-                    refreshCalendar();
-                } else if (pick.equals("延后10分钟")) {
-                    long t = System.currentTimeMillis() + 10 * 60000L;
-                    ContentValues cv = new ContentValues();
-                    cv.put("trigger_at", t); cv.put("done", 0); cv.put("remind", 1);
-                    cv.put("updated", System.currentTimeMillis());
-                    db.update("reminders", cv, "id=?", new String[]{String.valueOf(id)});
-                    Reminders.cancel(this, id); Reminders.schedule(this, id, t, true, false);
-                    toast("已延后到 " + Reminders.fmt(t)); refreshCalendar();
-                } else if (pick.equals("看关联条目")) showEntry(entryId);
-                else new AlertDialog.Builder(this).setMessage("删除这条提醒/日程？")
-                    .setPositiveButton("删除", (x,y) -> { Reminders.cancel(this, id);
-                        db.delete("reminders","id=?",new String[]{String.valueOf(id)}); refreshCalendar(); })
-                    .setNegativeButton("取消", null).show();
-            }).show();
-    }
-    void rescheduleOne(long id) {
-        Cursor c = db.rawQuery("SELECT trigger_at,repeat_type,remind,done FROM reminders WHERE id=?",
-                new String[]{String.valueOf(id)});
-        if (c.moveToFirst()) {
-            long t = Reminders.nextTrigger(c.getLong(0), c.getInt(1));
-            if (t != c.getLong(0)) { ContentValues cv = new ContentValues(); cv.put("trigger_at", t);
-                db.update("reminders", cv, "id=?", new String[]{String.valueOf(id)}); }
-            Reminders.schedule(this, id, t, c.getInt(2) == 1, c.getInt(3) == 1);
-        }
-        c.close();
-    }
+    void refreshCalendar() { if (todoPage != null) todoPage.refresh(); }
     void maybeExactAlarmPrompt() {
         if (Build.VERSION.SDK_INT >= 31 && !Reminders.canExact(this))
             new AlertDialog.Builder(this).setTitle("精确闹钟权限未开")
@@ -715,16 +837,16 @@ public class MainActivity extends Activity {
             else when.set(Calendar.HOUR_OF_DAY, 9);
             when.set(Calendar.MINUTE, 0);
         }
-        final int[] repeat = {0}; final long[] linkEntry = {presetEntry};
+        final int[] repeat = {0}; final int[] priority = {Reminders.PRI_NORMAL}; final long[] linkEntry = {presetEntry};
         CheckBox remindCb = new CheckBox(this); remindCb.setText("到点提醒（关掉=只记事的日程，不响铃）");
         remindCb.setChecked(true);
         if (presetTitle != null) titleEt.setText(presetTitle);
         if (id >= 0) { Cursor c = db.rawQuery(
-                "SELECT title,note,trigger_at,repeat_type,remind,entry_id FROM reminders WHERE id=?",
+                "SELECT title,note,trigger_at,repeat_type,remind,entry_id,COALESCE(priority,1) FROM reminders WHERE id=?",
                 new String[]{String.valueOf(id)});
             if (c.moveToFirst()) { titleEt.setText(c.getString(0)); noteEt.setText(c.getString(1));
                 when.setTimeInMillis(c.getLong(2)); repeat[0] = c.getInt(3);
-                remindCb.setChecked(c.getInt(4) == 1); linkEntry[0] = c.getLong(5); } c.close(); }
+                remindCb.setChecked(c.getInt(4) == 1); linkEntry[0] = c.getLong(5); priority[0] = c.getInt(6); } c.close(); }
         Button dateBtn = new Button(this), timeBtn = new Button(this);
         Runnable updBtns = () -> { dateBtn.setText("日期：" + new SimpleDateFormat("yyyy-MM-dd E", Locale.CHINA).format(when.getTime()));
             timeBtn.setText("时间：" + new SimpleDateFormat("HH:mm", Locale.US).format(when.getTime())); };
@@ -739,6 +861,10 @@ public class MainActivity extends Activity {
         repeatSp.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
                 new String[]{"不重复","每天","每周"}));
         repeatSp.setSelection(repeat[0]);
+        Spinner priSp = new Spinner(this);
+        priSp.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"低","普通","高"}));
+        priSp.setSelection(priority[0]);
         // 关联知识库条目（可选）
         List<Long> entryIds = new ArrayList<>(); List<String> entryNames = new ArrayList<>();
         entryIds.add(0L); entryNames.add("不关联条目");
@@ -750,6 +876,7 @@ public class MainActivity extends Activity {
         int sel = entryIds.indexOf(linkEntry[0]); if (sel >= 0) entrySp.setSelection(sel);
         form.addView(titleEt); form.addView(noteEt); form.addView(dateBtn); form.addView(timeBtn);
         TextView repTv = new TextView(this); repTv.setText("重复："); form.addView(repTv); form.addView(repeatSp);
+        TextView priTv = new TextView(this); priTv.setText("优先级："); form.addView(priTv); form.addView(priSp);
         form.addView(remindCb);
         TextView linkTv = new TextView(this); linkTv.setText("关联知识库条目："); form.addView(linkTv); form.addView(entrySp);
         ScrollView sv = new ScrollView(this); sv.addView(form);
@@ -765,6 +892,7 @@ public class MainActivity extends Activity {
                 cv.put("trigger_at", t); cv.put("repeat_type", rep);
                 cv.put("remind", remind ? 1 : 0); cv.put("done", 0);
                 cv.put("entry_id", entryIds.get(entrySp.getSelectedItemPosition()));
+                cv.put("priority", priSp.getSelectedItemPosition());
                 cv.put("updated", now);
                 long rid = id;
                 if (id >= 0) db.update("reminders", cv, "id=?", new String[]{String.valueOf(id)});
@@ -775,7 +903,7 @@ public class MainActivity extends Activity {
                 if (remind) maybeExactAlarmPrompt();
                 Calendar c = Calendar.getInstance(); c.setTimeInMillis(t);
                 calYear = c.get(Calendar.YEAR); calMonth = c.get(Calendar.MONTH);
-                calSelDay = c.get(Calendar.DAY_OF_MONTH); showAllReminders = false;
+                calSelDay = c.get(Calendar.DAY_OF_MONTH);
                 refreshCalendar();
             }).setNegativeButton("取消", null).show();
     }
@@ -802,6 +930,7 @@ public class MainActivity extends Activity {
         try { startActivity(i); } catch (ActivityNotFoundException e) { toast("手机上没有可用的邮件应用"); }
     }
     void promptSendToMuse(String title, long createdMs, String body) {
+        if (!getSharedPreferences("settings", MODE_PRIVATE).getBoolean("prompt_send_claude", true)) return;
         new AlertDialog.Builder(this).setTitle("转写完成")
             .setMessage("已存入知识库。要发给 Muse 吗？")
             .setPositiveButton("发给 Muse", (d,w) -> shareToMuse(title, createdMs, body))
@@ -1004,7 +1133,7 @@ public class MainActivity extends Activity {
         t.put(toolDef("set_entry_category","把条目归到某分类（不存在自动创建，未分类=移出）",new String[][]{{"id","integer","条目 id"},{"category","string","分类名"}},new String[]{"id","category"}));
         t.put(toolDef("set_recording_category","把录音文件归到某分类，已入库转写同步改分类",new String[][]{{"filename","string","录音文件名，如 20261230-020000.wav"},{"category","string","分类名"}},new String[]{"filename","category"}));
         t.put(toolDef("list_reminders","列提醒/日程（默认只列待触发，含重复/关联条目）",new String[][]{{"include_done","boolean","可选，true=含已完成"}},new String[]{}));
-        t.put(toolDef("add_reminder","在 App 内设提醒/日程，到点手机响铃通知。时间用 time 字符串 yyyy-MM-dd HH:mm（手机本地时区）或 trigger_at 毫秒",new String[][]{{"title","string","标题"},{"time","string","yyyy-MM-dd HH:mm"},{"trigger_at","integer","可选，毫秒时间戳，与 time 二选一"},{"note","string","可选，备注"},{"repeat","string","可选：none/daily/weekly 或 不重复/每天/每周"},{"remind","boolean","可选，默认 true；false=只记事日程不响铃"},{"entry_id","integer","可选，关联知识库条目 id"}},new String[]{"title"}));
+        t.put(toolDef("add_reminder","在 App 内设提醒/日程，到点手机响铃通知。时间用 time 字符串 yyyy-MM-dd HH:mm（手机本地时区）或 trigger_at 毫秒",new String[][]{{"title","string","标题"},{"time","string","yyyy-MM-dd HH:mm"},{"trigger_at","integer","可选，毫秒时间戳，与 time 二选一"},{"note","string","可选，备注"},{"repeat","string","可选：none/daily/weekly 或 不重复/每天/每周"},{"remind","boolean","可选，默认 true；false=只记事日程不响铃"},{"priority","string","可选：low/normal/high 或 低/普通/高，默认普通"},{"entry_id","integer","可选，关联知识库条目 id"}},new String[]{"title"}));
         t.put(toolDef("complete_reminder","标记提醒完成并取消闹钟",new String[][]{{"id","integer","提醒 id"}},new String[]{"id"}));
         t.put(toolDef("delete_reminder","删除提醒/日程并取消闹钟",new String[][]{{"id","integer","提醒 id"}},new String[]{"id"}));
         t.put(toolDef("list_events","按日期范围查日程/提醒，from/to 用 yyyy-MM-dd 或毫秒",new String[][]{{"from","string","起始日期 yyyy-MM-dd"},{"to","string","结束日期 yyyy-MM-dd（含当天）"}},new String[]{"from","to"}));
@@ -1079,6 +1208,9 @@ public class MainActivity extends Activity {
                 cv.put("trigger_at", t); cv.put("repeat_type", rep);
                 cv.put("remind", remind ? 1 : 0); cv.put("done", 0);
                 cv.put("entry_id", a.optLong("entry_id", 0));
+                String priS = a.optString("priority", "normal");
+                cv.put("priority", (priS.equals("high") || priS.equals("高")) ? Reminders.PRI_HIGH
+                        : (priS.equals("low") || priS.equals("低")) ? Reminders.PRI_LOW : Reminders.PRI_NORMAL);
                 cv.put("created", now); cv.put("updated", now);
                 long rid = db.insert("reminders", null, cv);
                 Reminders.schedule(this, rid, t, remind, false);
@@ -1174,7 +1306,7 @@ public class MainActivity extends Activity {
         catch (Exception e) { return -1; }
     }
     JSONObject reminderJson(long id) throws Exception {
-        Cursor c = db.rawQuery("SELECT id,title,note,trigger_at,repeat_type,remind,done,entry_id"
+        Cursor c = db.rawQuery("SELECT id,title,note,trigger_at,repeat_type,remind,done,entry_id,COALESCE(priority,1)"
                 + " FROM reminders WHERE id=?", new String[]{String.valueOf(id)});
         if (!c.moveToFirst()) { c.close(); throw new Exception("提醒不存在"); }
         JSONObject o = reminderRowJson(c); c.close(); return o;
@@ -1185,10 +1317,10 @@ public class MainActivity extends Activity {
                 .put("time", Reminders.fmt(c.getLong(3)))
                 .put("repeat", Reminders.repeatName(c.getInt(4)))
                 .put("remind", c.getInt(5) == 1).put("done", c.getInt(6) == 1)
-                .put("entry_id", c.getLong(7));
+                .put("entry_id", c.getLong(7)).put("priority", Reminders.priorityName(c.getInt(8)));
     }
     JSONArray toolListReminders(boolean includeDone, long from, long to) throws Exception {
-        Cursor c = db.rawQuery("SELECT id,title,note,trigger_at,repeat_type,remind,done,entry_id"
+        Cursor c = db.rawQuery("SELECT id,title,note,trigger_at,repeat_type,remind,done,entry_id,COALESCE(priority,1)"
                 + " FROM reminders WHERE trigger_at>=? AND trigger_at<?"
                 + (includeDone ? "" : " AND done=0") + " ORDER BY trigger_at",
                 new String[]{String.valueOf(from), String.valueOf(to)});

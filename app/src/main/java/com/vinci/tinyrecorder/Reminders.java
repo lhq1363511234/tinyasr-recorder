@@ -18,6 +18,7 @@ public class Reminders {
     public static final String ACTION_DONE = "com.vinci.tinyrecorder.REMINDER_DONE";
     public static final String ACTION_SNOOZE = "com.vinci.tinyrecorder.REMINDER_SNOOZE";
     public static final int REPEAT_NONE = 0, REPEAT_DAILY = 1, REPEAT_WEEKLY = 2;
+    public static final int PRI_LOW = 0, PRI_NORMAL = 1, PRI_HIGH = 2;
 
     public static SQLiteDatabase openDb(Context ctx) {
         SQLiteDatabase db = SQLiteDatabase.openOrCreateDatabase(
@@ -30,7 +31,16 @@ public class Reminders {
         db.execSQL("CREATE TABLE IF NOT EXISTS reminders(id INTEGER PRIMARY KEY AUTOINCREMENT,"
                 + "title TEXT,note TEXT,trigger_at INTEGER,repeat_type INTEGER DEFAULT 0,"
                 + "remind INTEGER DEFAULT 1,done INTEGER DEFAULT 0,entry_id INTEGER DEFAULT 0,"
-                + "created INTEGER,updated INTEGER)");
+                + "created INTEGER,updated INTEGER,priority INTEGER DEFAULT 1)");
+        // 模块5 原地升级：旧表补 priority 列（默认普通），不动已有数据
+        boolean hasPri = false;
+        Cursor pc = db.rawQuery("PRAGMA table_info(reminders)", null);
+        while (pc.moveToNext()) if ("priority".equals(pc.getString(1))) hasPri = true;
+        pc.close();
+        if (!hasPri) db.execSQL("ALTER TABLE reminders ADD COLUMN priority INTEGER DEFAULT 1");
+    }
+    public static String priorityName(int pri) {
+        return pri == PRI_HIGH ? "高" : pri == PRI_LOW ? "低" : "普通";
     }
     public static String repeatName(int r) {
         return r == REPEAT_DAILY ? "每天" : r == REPEAT_WEEKLY ? "每周" : "不重复";
@@ -40,11 +50,15 @@ public class Reminders {
     }
     /** 下一次触发时间（重复提醒推进到未来；不重复原样返回） */
     public static long nextTrigger(long triggerAt, int repeat) {
-        long t = triggerAt, now = System.currentTimeMillis();
-        if (repeat == REPEAT_NONE) return t;
-        long step = repeat == REPEAT_DAILY ? 86400000L : 7 * 86400000L;
-        while (t <= now) t += step;
-        return t;
+        long now = System.currentTimeMillis();
+        if (repeat == REPEAT_NONE) return triggerAt;
+        // 按本地时区日历推进（Calendar 加天/周），夏令时切换后仍保持同一钟点，
+        // 不用固定毫秒步长（GPT 提醒层：重复规则和时区处理）
+        Calendar c = Calendar.getInstance();
+        c.setTimeInMillis(triggerAt);
+        int field = repeat == REPEAT_DAILY ? Calendar.DAY_OF_MONTH : Calendar.WEEK_OF_YEAR;
+        while (c.getTimeInMillis() <= now) c.add(field, 1);
+        return c.getTimeInMillis();
     }
 
     public static boolean canExact(Context ctx) {

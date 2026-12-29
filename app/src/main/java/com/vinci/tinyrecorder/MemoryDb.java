@@ -136,32 +136,61 @@ public final class MemoryDb {
         return db.insertWithOnConflict("tags", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
     }
 
+    // FTS 索引列：标题/正文/标签/原始转写/整理稿（模块4 扩列，fts_version=2）
+    private static final String FTS_SELECT =
+            "SELECT e.id, IFNULL(e.title,''), IFNULL(e.body,''), IFNULL(e.tags,''), "
+            + "IFNULL(t.raw_text,''), IFNULL(n.notes,'') FROM entries e "
+            + "LEFT JOIN transcripts t ON t.entry_id=e.id "
+            + "LEFT JOIN (SELECT entry_id, GROUP_CONCAT(content,' ') notes FROM edited_notes GROUP BY entry_id) n "
+            + "ON n.entry_id=e.id";
+
+    private static String ftsRefresh(String idExpr) {
+        return "DELETE FROM entries_fts WHERE rowid=" + idExpr + "; "
+                + "INSERT INTO entries_fts(rowid,title,body,tags,raw,notes) "
+                + FTS_SELECT + " WHERE e.id=" + idExpr + ";";
+    }
+
     /** 建 FTS5 索引与同步触发器；不支持 FTS5 的设备静默跳过（搜索回退 LIKE）。 */
     static synchronized void ensureFts(SQLiteDatabase db) {
-        if (tableExists(db, "entries_fts")) return;
+        if (tableExists(db, "entries_fts") && metaInt(db, "fts_version", 1) >= 2) return;
+        // 旧索引（只有 title/body/tags）升级：删触发器与旧表后按新列重建，只动索引不动数据
+        for (String trg : new String[]{"entries_fts_ai", "entries_fts_ad", "entries_fts_au",
+                "transcripts_fts_ai", "notes_fts_ai", "notes_fts_au", "notes_fts_ad"})
+            db.execSQL("DROP TRIGGER IF EXISTS " + trg);
+        db.execSQL("DROP TABLE IF EXISTS entries_fts");
         String mode = null;
         try {
-            db.execSQL("CREATE VIRTUAL TABLE entries_fts USING fts5(title, body, tags, tokenize='trigram')");
+            db.execSQL("CREATE VIRTUAL TABLE entries_fts USING fts5(title, body, tags, raw, notes, tokenize='trigram')");
             mode = "fts5-trigram";
         } catch (Exception e1) {
             try {
-                db.execSQL("CREATE VIRTUAL TABLE entries_fts USING fts5(title, body, tags)");
+                db.execSQL("CREATE VIRTUAL TABLE entries_fts USING fts5(title, body, tags, raw, notes)");
                 mode = "fts5-unicode61";
             } catch (Exception e2) {
                 putMeta(db, "fts_mode", "none-like-fallback");
+                putMeta(db, "fts_version", "2");
                 return;
             }
         }
-        db.execSQL("INSERT INTO entries_fts(rowid, title, body, tags) "
-                + "SELECT id, IFNULL(title,''), IFNULL(body,''), IFNULL(tags,'') FROM entries");
-        db.execSQL("CREATE TRIGGER IF NOT EXISTS entries_fts_ai AFTER INSERT ON entries BEGIN "
-                + "INSERT INTO entries_fts(rowid,title,body,tags) VALUES(new.id,IFNULL(new.title,''),IFNULL(new.body,''),IFNULL(new.tags,'')); END");
-        db.execSQL("CREATE TRIGGER IF NOT EXISTS entries_fts_ad AFTER DELETE ON entries BEGIN "
+        db.execSQL("INSERT INTO entries_fts(rowid, title, body, tags, raw, notes) " + FTS_SELECT);
+        db.execSQL("CREATE TRIGGER entries_fts_ai AFTER INSERT ON entries BEGIN "
+                + ftsRefresh("new.id") + " END");
+        db.execSQL("CREATE TRIGGER entries_fts_ad AFTER DELETE ON entries BEGIN "
                 + "DELETE FROM entries_fts WHERE rowid=old.id; END");
-        db.execSQL("CREATE TRIGGER IF NOT EXISTS entries_fts_au AFTER UPDATE ON entries BEGIN "
-                + "DELETE FROM entries_fts WHERE rowid=old.id; "
-                + "INSERT INTO entries_fts(rowid,title,body,tags) VALUES(new.id,IFNULL(new.title,''),IFNULL(new.body,''),IFNULL(new.tags,'')); END");
+        db.execSQL("CREATE TRIGGER entries_fts_au AFTER UPDATE ON entries BEGIN "
+                + ftsRefresh("new.id") + " END");
+        // 原始转写入库后同步（raw_text 本身不可改，无 UPDATE/DELETE 触发器需要）
+        db.execSQL("CREATE TRIGGER transcripts_fts_ai AFTER INSERT ON transcripts BEGIN "
+                + ftsRefresh("new.entry_id") + " END");
+        // 整理稿增删改同步
+        db.execSQL("CREATE TRIGGER notes_fts_ai AFTER INSERT ON edited_notes BEGIN "
+                + ftsRefresh("new.entry_id") + " END");
+        db.execSQL("CREATE TRIGGER notes_fts_au AFTER UPDATE ON edited_notes BEGIN "
+                + ftsRefresh("new.entry_id") + " END");
+        db.execSQL("CREATE TRIGGER notes_fts_ad AFTER DELETE ON edited_notes BEGIN "
+                + ftsRefresh("old.entry_id") + " END");
         putMeta(db, "fts_mode", mode);
+        putMeta(db, "fts_version", "2");
     }
 
     /**
