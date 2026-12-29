@@ -133,8 +133,9 @@ public class MainActivity extends Activity {
         recList.setLayoutParams(new LinearLayout.LayoutParams(-1, Design.dp(this, 320)));
         recCatRow = new LinearLayout(this);
         HorizontalScrollView recCatScroll = new HorizontalScrollView(this); recCatScroll.addView(recCatRow);
+        recCatScroll.setHorizontalFadingEdgeEnabled(true); recCatScroll.setFadingEdgeLength(Design.dp(this, 24));
         recordPage.listBox().addView(recCatScroll); recordPage.listBox().addView(recList);
-        View recEmpty = Design.emptyState(this, pal, "还没有录音。点上方大按钮，说出来就会离线转成文字入库。", null, null);
+        View recEmpty = Design.emptyState(this, pal, "还没有录音。点下方大按钮，说出来就会离线转成文字入库。", null, null);
         recordPage.listBox().addView(recEmpty); recList.setEmptyView(recEmpty);
         recordPage.root.setVisibility(View.GONE);
         frame.addView(recordPage.root);
@@ -143,16 +144,28 @@ public class MainActivity extends Activity {
         searchEt = new EditText(this); searchEt.setHint("搜我学过的、知道的、关于我的一切…"); Design.styleSearch(searchEt, pal);
         searchEt.addTextChangedListener(new TextWatcher(){ public void afterTextChanged(Editable s){ refreshKb(s.toString().trim()); }
             public void beforeTextChanged(CharSequence s,int a,int b,int c){} public void onTextChanged(CharSequence s,int a,int b,int c){} });
-        LinearLayout kbBtns = new LinearLayout(this);
-        Button addBtn = Design.ghostButton(this, pal, "＋ 新建条目");
+        // 知识库操作分两行等宽，不挤一行
+        LinearLayout kbBtns = new LinearLayout(this); kbBtns.setOrientation(LinearLayout.VERTICAL);
+        Button addBtn = Design.primaryButton(this, pal, "＋ 新建条目");
         Button expBtn = Design.ghostButton(this, pal, "导出");
         Button impBtn = Design.ghostButton(this, pal, "导入");
         Button catBtn = Design.ghostButton(this, pal, "分类管理");
         Button mcpBtn = Design.ghostButton(this, pal, "MCP 服务");
-        kbBtns.addView(addBtn); kbBtns.addView(catBtn); kbBtns.addView(mcpBtn); kbBtns.addView(expBtn); kbBtns.addView(impBtn);
+        LinearLayout kbRow1 = new LinearLayout(this), kbRow2 = new LinearLayout(this);
+        kbRow2.setPadding(0, Design.dp(this, Design.GAP_S), 0, 0);
+        for (Button b : new Button[]{addBtn, catBtn, mcpBtn}) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
+            lp.rightMargin = Design.dp(this, Design.GAP_S); b.setLayoutParams(lp); kbRow1.addView(b);
+        }
+        for (Button b : new Button[]{expBtn, impBtn}) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
+            lp.rightMargin = Design.dp(this, Design.GAP_S); b.setLayoutParams(lp); kbRow2.addView(b);
+        }
+        kbBtns.addView(kbRow1); kbBtns.addView(kbRow2);
         kbList = new ListView(this);
         kbCatRow = new LinearLayout(this);
         HorizontalScrollView kbCatScroll = new HorizontalScrollView(this); kbCatScroll.addView(kbCatRow);
+        kbCatScroll.setHorizontalFadingEdgeEnabled(true); kbCatScroll.setFadingEdgeLength(Design.dp(this, 24));
         pageKb.addView(searchEt); pageKb.addView(kbCatScroll); pageKb.addView(kbBtns); pageKb.addView(kbList);
         View kbEmpty = Design.emptyState(this, pal, "知识库还是空的。录一段话，或点「＋ 新建条目」写下第一条记忆。", null, null);
         pageKb.addView(kbEmpty); kbList.setEmptyView(kbEmpty);
@@ -700,9 +713,13 @@ public class MainActivity extends Activity {
             else { Cursor c = cid < 0 ? db.rawQuery("SELECT COUNT(*) FROM entries", null)
                     : db.rawQuery("SELECT COUNT(*) FROM entries WHERE IFNULL(category_id,0)=?", new String[]{String.valueOf(cid)});
                 count = c.moveToFirst() ? (int) c.getLong(0) : 0; c.close(); }
-            Button b = new Button(this);
             long cur = forRec ? recFilterCat : kbFilterCat;
-            b.setText(allNames.get(i) + " " + count + (cid == cur ? " ✓" : ""));
+            Button b = Design.chipButton(this, pal,
+                    allNames.get(i) + " " + count + (cid == cur ? " ✓" : ""), cid == cur);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+            lp.rightMargin = Design.dp(this, Design.GAP_S);
+            lp.topMargin = Design.dp(this, Design.GAP_S); lp.bottomMargin = Design.dp(this, Design.GAP_S);
+            b.setLayoutParams(lp);
             b.setOnClickListener(v -> { if (forRec) { recFilterCat = cid; refreshRecs(); }
                 else { kbFilterCat = cid; refreshKb(searchEt.getText().toString().trim()); } });
             row.addView(b);

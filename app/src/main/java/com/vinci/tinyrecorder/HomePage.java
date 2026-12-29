@@ -49,10 +49,12 @@ public final class HomePage {
         this.db = db;
         this.actions = actions;
         root = new ScrollView(ctx);
-        root.setBackgroundColor(p.band);
+        root.setBackgroundColor(p.sheet); // sheet 以下同色，不露品牌带横条
         root.setFillViewport(true);
         content = new LinearLayout(ctx);
         content.setOrientation(LinearLayout.VERTICAL);
+        content.setClipChildren(false); // 搜索条负边距探入品牌带不被裁切
+        root.setClipChildren(false);
         root.addView(content);
     }
 
@@ -62,6 +64,7 @@ public final class HomePage {
         LinearLayout sheet = new LinearLayout(ctx);
         sheet.setOrientation(LinearLayout.VERTICAL);
         sheet.setBackground(Design.sheetBg(ctx, p));
+        sheet.setClipChildren(false);
         int pad = Design.dp(ctx, Design.PAGE_PAD);
         sheet.setPadding(pad, 0, pad, Design.dp(ctx, Design.GAP_L));
         // 搜索条压交界：负上边距探入品牌带
@@ -367,8 +370,8 @@ public final class HomePage {
         c.close();
         if (n == 0) {
             View empty = Design.emptyState(ctx, p,
-                    "还没有记忆。录一段话，或在知识库里写下第一条。",
-                    "开始录音", actions::onRecord);
+                    "还没有记忆。点上面的开始录音，或在知识库里写下第一条。",
+                    null, null); // 上方已有主录音按钮，空状态不重复
             sheet.addView(empty);
             Design.cardIn(empty, idx++);
         }

@@ -259,11 +259,16 @@ public final class TodoPage {
     private void calendarSection() {
         LinearLayout head = new LinearLayout(ctx);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        Button prev = Design.ghostButton(ctx, p, "◀");
-        Button next = Design.ghostButton(ctx, p, "▶");
-        Button today = Design.ghostButton(ctx, p, "今天");
-        TextView t = Design.text(ctx, p, calYear + " 年 " + (calMonth + 1) + " 月", 18, p.text, true);
+        Button prev = Design.chipButton(ctx, p, "◀", false);
+        Button next = Design.chipButton(ctx, p, "▶", false);
+        Button today = Design.chipButton(ctx, p, "今天", false);
+        for (Button b : new Button[]{prev, next}) {
+            b.setPadding(Design.dp(ctx, 10), Design.dp(ctx, 6), Design.dp(ctx, 10), Design.dp(ctx, 6));
+        }
+        prev.setContentDescription("上个月"); next.setContentDescription("下个月");
+        TextView t = Design.text(ctx, p, calYear + " 年 " + (calMonth + 1) + " 月", 17, p.text, true);
         t.setGravity(Gravity.CENTER);
+        t.setSingleLine(true);
         t.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
         prev.setOnClickListener(v -> { if (--calMonth < 0) { calMonth = 11; calYear--; } refresh(); });
         next.setOnClickListener(v -> { if (++calMonth > 11) { calMonth = 0; calYear++; } refresh(); });
@@ -292,7 +297,7 @@ public final class TodoPage {
             tv.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
             week.addView(tv);
         }
-        week.setPadding(0, Design.dp(ctx, Design.GAP_M), 0, Design.dp(ctx, Design.GAP_S));
+        week.setPadding(0, Design.dp(ctx, Design.GAP_S), 0, Design.dp(ctx, 4));
         content.addView(week);
 
         Calendar first = Calendar.getInstance(); first.clear(); first.set(calYear, calMonth, 1);
@@ -305,7 +310,7 @@ public final class TodoPage {
             LinearLayout cell = new LinearLayout(ctx);
             cell.setOrientation(LinearLayout.VERTICAL);
             cell.setGravity(Gravity.CENTER);
-            cell.setLayoutParams(new LinearLayout.LayoutParams(0, Design.dp(ctx, 52), 1));
+            cell.setLayoutParams(new LinearLayout.LayoutParams(0, Design.dp(ctx, 44), 1));
             if (i >= lead) {
                 int d = i - lead + 1;
                 boolean isToday = todayC.get(Calendar.YEAR) == calYear

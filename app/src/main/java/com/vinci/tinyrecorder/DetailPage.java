@@ -223,34 +223,42 @@ public final class DetailPage {
         // 关联记录：手动关联 + 同分类/同标签建议
         addRelated(e);
 
-        // 操作区
+        // 操作区：主次分明——编辑整理为主按钮，本地整理次之，其余收「更多」菜单
         content.addView(spaced(Design.divider(ctx, pal), 24));
-        LinearLayout ops1 = btnRow();
-        ops1.addView(opBtn("编辑整理", () -> showEdit(id)));
-        ops1.addView(opBtn("本地整理", () -> act.onOrganize(id)));
-        ops1.addView(opBtn("复制", () -> copy(e)));
-        ops1.addView(opBtn("分享", () -> act.onShare(e.title, e.created, shareBody(e))));
-        content.addView(spaced(ops1, 12));
-        LinearLayout ops2 = btnRow();
-        ops2.addView(opBtn("发给 Muse", () -> act.onShare(e.title, e.created, shareBody(e))));
-        ops2.addView(opBtn("邮件给 Muse", () -> act.onEmail(e.title, e.created, shareBody(e))));
-        ops2.addView(opBtn("设提醒", () -> act.onReminder(id, e.title)));
-        content.addView(spaced(ops2, 8));
-        LinearLayout ops3 = btnRow();
-        ops3.addView(opBtn("改分类", () -> act.pickCategory(e.catId, cat -> {
-            ContentValues cv = new ContentValues();
-            cv.put("category_id", cat); cv.put("updated", System.currentTimeMillis());
-            db.update("entries", cv, "id=?", new String[]{String.valueOf(id)});
-            act.onChanged(); show(id);
-        })));
-        ops3.addView(opBtn("关联记录", () -> pickLink(e)));
-        Button del = opBtn("删除", () -> confirmDelete(e));
-        del.setTextColor(pal.error);
-        ops3.addView(del);
-        content.addView(spaced(ops3, 8));
+        LinearLayout ops = btnRow();
+        Button editBtn = Design.primaryButton(ctx, pal, "编辑整理");
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, -2, 1);
+        elp.rightMargin = Design.dp(ctx, 8); editBtn.setLayoutParams(elp);
+        editBtn.setOnClickListener(v -> showEdit(id));
+        ops.addView(editBtn);
+        ops.addView(opBtn("本地整理", () -> act.onOrganize(id)));
+        ops.addView(opBtn("更多", () -> showMoreMenu(e)));
+        content.addView(spaced(ops, 12));
 
         setupPlayer(e);
         Design.pageIn(root);
+    }
+
+    /** 次要操作收进菜单：复制/分享/发给 Muse/邮件/设提醒/改分类/关联/删除。 */
+    private void showMoreMenu(Entry e) {
+        String[] items = {"复制", "分享", "发给 Muse", "邮件给 Muse", "设提醒", "改分类", "关联记录", "删除"};
+        new AlertDialog.Builder(ctx).setTitle(e.title.isEmpty() ? "无题" : e.title)
+                .setItems(items, (d, w) -> {
+                    switch (w) {
+                        case 0: copy(e); break;
+                        case 1: case 2: act.onShare(e.title, e.created, shareBody(e)); break;
+                        case 3: act.onEmail(e.title, e.created, shareBody(e)); break;
+                        case 4: act.onReminder(e.id, e.title); break;
+                        case 5: act.pickCategory(e.catId, cat -> {
+                            ContentValues cv = new ContentValues();
+                            cv.put("category_id", cat); cv.put("updated", System.currentTimeMillis());
+                            db.update("entries", cv, "id=?", new String[]{String.valueOf(e.id)});
+                            act.onChanged(); show(e.id);
+                        }); break;
+                        case 6: pickLink(e); break;
+                        case 7: confirmDelete(e); break;
+                    }
+                }).show();
     }
 
     private String shareBody(Entry e) {
@@ -596,8 +604,7 @@ public final class DetailPage {
     private View backRow(String title) {
         LinearLayout row = new LinearLayout(ctx);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        Button back = Design.ghostButton(ctx, pal, "‹ 返回");
-        back.setContentDescription("返回");
+        Button back = Design.backButton(ctx, pal);
         back.setOnClickListener(v -> { stopPlayer(); act.onBack(); });
         row.addView(back);
         TextView tv = Design.text(ctx, pal, title, 15, pal.text2, false);

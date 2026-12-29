@@ -71,9 +71,7 @@ public final class SettingsPage {
         LinearLayout top = new LinearLayout(ctx);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        TextView back = Design.text(ctx, p, "‹ 返回", 16, p.brand, true);
-        back.setContentDescription("返回首页");
-        Design.pressable(back, p);
+        Button back = Design.backButton(ctx, p);
         back.setOnClickListener(v -> actions.onBack());
         top.addView(back);
         TextView title = Design.title(ctx, p, "设置");

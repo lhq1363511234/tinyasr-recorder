@@ -18,6 +18,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
@@ -86,12 +87,12 @@ public final class SearchPage {
         // 顶栏：返回 + 标题
         LinearLayout head = new LinearLayout(ctx);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        TextView back = Design.text(ctx, p, "‹", 28, p.text, false);
-        back.setPadding(0, 0, Design.dp(ctx, Design.GAP_M), 0);
-        back.setContentDescription("返回");
-        Design.pressable(back, p);
+        Button back = Design.backButton(ctx, p);
         back.setOnClickListener(v -> actions.onBack());
         head.addView(back);
+        View headGap = spacer(Design.GAP_M);
+        headGap.setLayoutParams(new LinearLayout.LayoutParams(Design.dp(ctx, Design.GAP_M), 1));
+        head.addView(headGap);
         head.addView(Design.title(ctx, p, "搜索"));
         root.addView(head);
         root.addView(spacer(Design.GAP_M));
@@ -227,6 +228,8 @@ public final class SearchPage {
     private HorizontalScrollView hScroll(View row) {
         HorizontalScrollView sv = new HorizontalScrollView(ctx);
         sv.setHorizontalScrollBarEnabled(false);
+        sv.setHorizontalFadingEdgeEnabled(true); // 右端渐隐提示可横滑
+        sv.setFadingEdgeLength(Design.dp(ctx, 32));
         sv.addView(row);
         return sv;
     }
@@ -234,7 +237,8 @@ public final class SearchPage {
     private TextView filterChip(String label, boolean selected, Runnable onTap) {
         TextView tv = Design.text(ctx, p, label, 13, selected ? p.onBrand : p.text2, selected);
         tv.setBackground(Design.rounded(selected ? p.brand : p.surface2, Design.RADIUS_PILL, ctx));
-        tv.setPadding(Design.dp(ctx, 14), Design.dp(ctx, 8), Design.dp(ctx, 14), Design.dp(ctx, 8));
+        tv.setSingleLine(true);
+        tv.setPadding(Design.dp(ctx, 12), Design.dp(ctx, 7), Design.dp(ctx, 12), Design.dp(ctx, 7));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
         lp.rightMargin = Design.dp(ctx, Design.GAP_S);
         tv.setLayoutParams(lp);
@@ -537,11 +541,17 @@ public final class SearchPage {
             content.addView(hScroll(wrap));
             content.addView(spacer(Design.GAP_L));
         }
-        content.addView(Design.caption(ctx, p,
-                "搜索范围：标题、正文、标签、原始转写、整理稿，全文关键词匹配（不是语义搜索）。"
-                + "3 字以上走全文索引，1–2 字走子串匹配，都在本机完成。"));
-        if (history.isEmpty() && hot.isEmpty())
+        content.addView(Design.caption(ctx, p, "在本机搜标题、正文和转写，不上传。"));
+        // 空态只在真的没有条目时出现（有条目只是没历史/标签时不误报）
+        if (history.isEmpty() && hot.isEmpty() && entryCount() == 0)
             content.addView(Design.emptyState(ctx, p, "还没有记忆可搜。先录一条，或写一条手记。", null, null));
+    }
+
+    private long entryCount() {
+        try {
+            Cursor c = db.rawQuery("SELECT COUNT(*) FROM entries", null);
+            long n = c.moveToFirst() ? c.getLong(0) : 0; c.close(); return n;
+        } catch (Exception e) { return 0; }
     }
 
     private void showNoResult(String q) {

@@ -6,6 +6,8 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
+import android.text.TextUtils;
 import android.content.res.ColorStateList;
 import android.os.Build;
 import android.provider.Settings;
@@ -204,28 +206,55 @@ public final class Design {
         return c;
     }
 
-    /** 主按钮（品牌色胶囊）。 */
-    public static Button primaryButton(Context ctx, Palette p, String s) {
+    /** 胶囊按钮共用：单行不折行、小内边距、禁用置灰（背景+文字状态色）。 */
+    private static Button pill(Context ctx, Palette p, String s, float sp, boolean bold,
+                               int fill, int textColor) {
         Button b = new Button(ctx);
-        b.setText(s); b.setTextSize(16); b.setTextColor(p.onBrand);
-        b.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        b.setText(s); b.setTextSize(sp);
+        b.setTypeface(Typeface.DEFAULT, bold ? Typeface.BOLD : Typeface.NORMAL);
         b.setAllCaps(false);
-        b.setBackground(rounded(p.brand, RADIUS_PILL, ctx));
-        b.setPadding(dp(ctx, 24), dp(ctx, 12), dp(ctx, 24), dp(ctx, 12));
+        b.setSingleLine(true);
+        b.setEllipsize(TextUtils.TruncateAt.END);
+        b.setIncludeFontPadding(false);
+        b.setMinWidth(0); b.setMinimumWidth(0);
+        b.setMinHeight(dp(ctx, 40)); b.setMinimumHeight(dp(ctx, 40));
+        StateListDrawable bg = new StateListDrawable();
+        bg.addState(new int[]{-android.R.attr.state_enabled},
+                rounded(p.dark ? p.surface2 : p.divider, RADIUS_PILL, ctx));
+        bg.addState(new int[]{}, rounded(fill, RADIUS_PILL, ctx));
+        b.setBackground(bg);
+        b.setTextColor(new ColorStateList(
+                new int[][]{{-android.R.attr.state_enabled}, {}},
+                new int[]{p.text2, textColor}));
+        b.setPadding(dp(ctx, 14), dp(ctx, 8), dp(ctx, 14), dp(ctx, 8));
         b.setStateListAnimator(null);
         pressable(b, p);
         return b;
     }
 
+    /** 主按钮（品牌色胶囊）。 */
+    public static Button primaryButton(Context ctx, Palette p, String s) {
+        return pill(ctx, p, s, 15, true, p.brand, p.onBrand);
+    }
+
     /** 次按钮（次级表面胶囊）。 */
     public static Button ghostButton(Context ctx, Palette p, String s) {
-        Button b = new Button(ctx);
-        b.setText(s); b.setTextSize(14); b.setTextColor(p.text);
-        b.setAllCaps(false);
-        b.setBackground(rounded(p.surface2, RADIUS_PILL, ctx));
-        b.setPadding(dp(ctx, 16), dp(ctx, 8), dp(ctx, 16), dp(ctx, 8));
-        b.setStateListAnimator(null);
-        pressable(b, p);
+        return pill(ctx, p, s, 14, false, p.surface2, p.text);
+    }
+
+    /** 全站统一返回按钮。 */
+    public static Button backButton(Context ctx, Palette p) {
+        Button b = ghostButton(ctx, p, "‹ 返回");
+        b.setContentDescription("返回");
+        return b;
+    }
+
+    /** 可点分类/筛选胶囊：选中品牌色，未选次级表面，单行。 */
+    public static Button chipButton(Context ctx, Palette p, String s, boolean selected) {
+        Button b = pill(ctx, p, s, 13, selected,
+                selected ? p.brand : p.surface2, selected ? p.onBrand : p.text2);
+        b.setPadding(dp(ctx, 12), dp(ctx, 6), dp(ctx, 12), dp(ctx, 6));
+        b.setMinHeight(dp(ctx, 36)); b.setMinimumHeight(dp(ctx, 36));
         return b;
     }
 

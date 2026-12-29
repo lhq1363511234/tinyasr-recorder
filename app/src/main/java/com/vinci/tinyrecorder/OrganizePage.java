@@ -409,8 +409,7 @@ public final class OrganizePage {
     private View backRow(String title) {
         LinearLayout row = new LinearLayout(ctx);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        Button back = Design.ghostButton(ctx, pal, "‹ 返回");
-        back.setContentDescription("返回");
+        Button back = Design.backButton(ctx, pal);
         back.setOnClickListener(v -> act.onBack());
         row.addView(back);
         TextView tv = Design.text(ctx, pal, title, 15, pal.text2, false);
