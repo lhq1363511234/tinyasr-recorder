@@ -4,12 +4,15 @@ name: screenshots
 # 若觉得 push 太频繁，删掉下面 push 段即可，只留手动。
 on:
   workflow_dispatch:
-  push:
+  workflow_run:
+    workflows: [build-apk]
+    types: [completed]
     branches: [main]
 permissions:
   contents: read
 jobs:
   screenshots:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
