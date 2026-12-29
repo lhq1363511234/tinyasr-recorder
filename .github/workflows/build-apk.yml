@@ -46,10 +46,10 @@ jobs:
           done
           gunzip -f zh.tzf.gz silero_vad.onnx.gz tinypar.tpar.gz
           ls -lh
-      - name: Build debug APK
+      - name: Unit tests + build debug APK (failures must be visible)
         run: |
-          set +e
-          gradle :app:assembleDebug --console=plain > build-log.txt 2>&1
+          set -o pipefail
+          gradle :app:testDebugUnitTest :app:assembleDebug --console=plain 2>&1 | tee build-log.txt
           echo "GRADLE_RC=$?" >> build-log.txt
           tail -n 50 build-log.txt
       - name: Publish output to apk-output branch
