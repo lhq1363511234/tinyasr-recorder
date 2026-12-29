@@ -35,3 +35,23 @@ Muse 侧连接：MCP 服务器地址 `http://手机IP:8765/mcp`，请求头 `Aut
 工具：list_categories、create_category、rename_category、delete_category、list_recordings（可按分类筛选）、search_knowledge、get_entry、add_entry、set_entry_category、set_recording_category。另有 REST 备用（同样要令牌）：GET /api/categories、GET /api/search?q=关键词、GET /api/recordings?category=分类名。
 
 明文 HTTP 说明：局域网/Tailscale 内直连没有域名证书，故 AndroidManifest 放行 usesCleartextTraffic；靠令牌校验 + 默认关闭 + 仅内网可达控制风险，不要把 8765 端口映射到公网。
+
+## 日历 / 提醒（闹钟）
+
+提醒不再连别的软件，全部在本 App 内：
+
+- 顶部「日历/提醒」页签：上月视图（有安排的日子标 ● 数量，今天标「今」），点某天看当天提醒/日程列表，可在该日新建；「全部待提醒」看所有待触发 + 已完成
+- 新建/编辑：标题、备注、日期、时间、重复（不重复/每天/每周）、提醒开关（关掉 = 只记事的日程，不响铃）、可关联一条知识库条目
+- 列表点条目：编辑 / 标记完成（或恢复）/ 延后 10 分钟 / 看关联条目 / 删除
+- 知识库条目详情有「⏰ 给这条设提醒」，标题和关联自动带上
+- 到点：高重要性通知（heads-up）+ 闹钟铃声 + 震动 + 全屏提醒意图，通知带「完成」「延后10分钟」按钮；重复提醒触发后自动排下一次；一次性提醒触发后标记完成（点延后可再激活）
+- 开机后自动恢复未触发提醒；关机期间错过的一次性提醒开机补发通知，不静默丢失
+
+权限与降级：
+
+- POST_NOTIFICATIONS：Android 13+ 首次打开运行时申请，不给则通知不弹（闹钟仍排，但看不到提醒，务必允许）
+- SCHEDULE_EXACT_ALARM：Android 12+ 精确闹钟需用户在系统设置开启；保存提醒时若未开会弹窗引导去开启。未开时降级用非精确闹钟兜底，可能延迟几分钟
+- RECEIVE_BOOT_COMPLETED：开机恢复提醒；VIBRATE：震动；USE_FULL_SCREEN_INTENT：锁屏全屏提醒（Android 14+ 部分机型需在设置里允许，未允许时降级为 heads-up 通知）
+- 提醒数据存本地 SQLite reminders 表（原地升级加表，旧知识库/分类数据保留）
+
+MCP 新增工具（Muse 可直接往本软件设提醒）：list_reminders、add_reminder（title + time「yyyy-MM-dd HH:mm」或 trigger_at 毫秒，可带 note/repeat/remind/entry_id）、complete_reminder、delete_reminder、list_events（from/to 日期范围查日程）。
