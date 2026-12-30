@@ -7,8 +7,8 @@ import org.junit.Test;
 
 /** 纯逻辑单测（不依赖 Android 运行时）；数据库迁移/FTS/触发器见 docs/TEST_PLAN.md 的真机与仪器测试清单。 */
 public class MemoryDbTest {
-    @Test public void schemaVersionIs2() {
-        assertEquals(2, MemoryDb.SCHEMA_VERSION);
+    @Test public void schemaVersionIs3() {
+        assertEquals(3, MemoryDb.SCHEMA_VERSION);
     }
 
     @Test public void splitTagsHandlesSpacesAndEmpty() {
