@@ -2,6 +2,7 @@ name: build-apk
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: write
@@ -46,14 +47,16 @@ jobs:
           done
           gunzip -f zh.tzf.gz silero_vad.onnx.gz tinypar.tpar.gz
           ls -lh
-      - name: Unit tests + build debug APK (failures must be visible)
+      # 原生层含 TinyASR + llama.cpp v1.2.0（CMake FetchContent 锁定版本，静态链接，
+      # Release 优化）；Qwen3 模型独立下载，不进 APK
+      - name: Unit tests + build debug/release APK (failures must be visible)
         run: |
           set -o pipefail
-          gradle :app:testDebugUnitTest :app:assembleDebug --console=plain 2>&1 | tee build-log.txt
+          gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --console=plain 2>&1 | tee build-log.txt
           echo "GRADLE_RC=$?" >> build-log.txt
           tail -n 50 build-log.txt
       - name: Publish output to apk-output branch
-        if: always()
+        if: always() && github.event_name != 'pull_request'
         run: |
           rm -rf /tmp/out && mkdir -p /tmp/out
           cp build-log.txt /tmp/out/ || echo "gradle step did not run; earlier step failed" > /tmp/out/build-log.txt
