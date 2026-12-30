@@ -266,8 +266,10 @@ fi
 tap_needle exact "首页" "底栏首页" || true
 if tap_needle desc "打开设置" "首页设置入口" || tap_needle contains "设置" "设置入口"; then
   shot 10-settings "设置页"
+  adb shell input swipe 540 1800 540 700 400 >/dev/null 2>&1; sleep 1
+  shot 11-settings-brain "设置页（整理大脑配置）"
   adb shell input swipe 540 1800 540 600 400 >/dev/null 2>&1; sleep 1
-  shot 11-settings-scroll "设置页（下半，备份区）"
+  shot 12-settings-scroll "设置页（下半，备份区）"
   back
 else
   miss "设置页未拍到"
