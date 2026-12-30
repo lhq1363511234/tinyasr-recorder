@@ -6,13 +6,20 @@ android {
         applicationId 'com.vinci.tinyrecorder'
         minSdk 26
         targetSdk 34
-        versionCode 1
-        versionName '1.0'
+        versionCode 2
+        versionName '1.1'
         ndk { abiFilters 'arm64-v8a' }
-        externalNativeBuild { cmake { cppFlags '' } }
+        externalNativeBuild { cmake {
+            cppFlags ''
+            // 原生代码 Release 优化（llama.cpp/ggml 推理性能依赖 -O3），APK 本体仍走 debug 签名便于直装
+            arguments '-DCMAKE_BUILD_TYPE=Release'
+        } }
     }
     externalNativeBuild { cmake { path 'src/main/cpp/CMakeLists.txt'; version '3.22.1' } }
-    buildTypes { debug { minifyEnabled false } }
+    buildTypes {
+        debug { minifyEnabled false }
+        release { minifyEnabled false }
+    }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     aaptOptions { noCompress 'tzf', 'onnx', 'tpar' }
 }
@@ -20,4 +27,6 @@ android {
 dependencies {
     implementation 'androidx.core:core:1.13.1'
     testImplementation 'junit:junit:4.13.2'
+    // 桌面单测用真实 org.json（Android 桩实现会抛 Stub!）；App 内用系统 org.json，不打包此依赖
+    testImplementation 'org.json:json:20240303'
 }
