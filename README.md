@@ -10,13 +10,13 @@
 - 搜索：独立搜索页，FTS5 全文（标题/正文/标签/原始转写/整理稿），历史/建议/热门标签/筛选/高亮；关键词匹配非语义搜索，界面如实注明
 - 待办提醒：逾期/今日/即将/已完成分组、优先级、滑动完成删除+撤销、日历月视图、精确闹钟与降级、开机恢复
 - 设置备份：主题浅/深/跟随、录音与整理开关、权限引导、MCP 审计、zip 备份（清单 SHA-256 校验）/恢复回滚、导入去重冲突处理
-- 本地整理：规则版摘要/要点/待办/重要信息/标签/关联，确认才写入，不联网、无大模型，如实标注
+- 整理升级：引擎链 cir「整理大脑」（设置填地址/令牌/开关/测试连接，OpenAI 兼容，默认 https://llm.opctoai.xyz，只发转写文字不发音频，令牌只存本机不进备份）→ 本地 Qwen3 小模型（llama.cpp，模型独立下载）→ 本地规则。转写后自动整理全链路：标题改名（用户改过的标题不覆盖）、摘要/要点/标签、行程/待办抽取（证据逐字校验、相对日期程序校正、没说时间不编）、逐条确认才设提醒；详情页可见整理进度/失败回退/引擎来源/历史版本，可手动重新整理。原文冻结不动，整理稿带版本与来源
 - 动效：统一 Motion 参数（页面转场/卡片入场/点击反馈/数字变化/标签入场/完成弹跳/删除滑出/撤销条），适配系统减少动态效果（动画缩放为 0 时直接落终态）
 - 连接 Muse：分享/邮件单向发送 + 内置 MCP 服务（默认关、令牌鉴权、审计日志，关 App 即停）
 
 ## 架构
 
-原生 Java + View（不引 Compose），单 Activity 承载页面模块：Design（设计系统/动效）/ HomePage / RecordPage / DetailPage / SearchPage / TodoPage / SettingsPage / OrganizePage；数据层 MemoryDb（SQLite schema v2、迁移备份、原始稿冻结触发器、FTS5）/ BackupManager / LocalOrganizer / Reminders；JNI 调 TinyASR Rust 静态库（arm64-v8a only）。minSdk 26、targetSdk 34。
+原生 Java + View（不引 Compose），单 Activity 承载页面模块：Design（设计系统/动效）/ HomePage / RecordPage / DetailPage / SearchPage / TodoPage / SettingsPage / OrganizePage；数据层 MemoryDb（SQLite schema v3、迁移备份、原始稿冻结触发器、FTS5、候选行程表）/ BackupManager / LocalOrganizer / LlmOrganizer / Reminders；JNI 调 TinyASR Rust 静态库与 llama.cpp（同 .so 静态链接，arm64-v8a only）。minSdk 26、targetSdk 34。
 
 ## 构建与安装
 
@@ -26,17 +26,17 @@
 
 ## 权限与隐私
 
-麦克风（录音）、通知（提醒）、精确闹钟、开机恢复、震动、全屏提醒、网络（仅 MCP 服务开启时局域网/Tailscale 直连，默认关）。录音/转写/数据库全本地，不上传、无账号、无统计；发给 Muse/邮件是用户点按才经所选应用出去；MCP 明文 HTTP 靠令牌+默认关+内网可达控制，不要映射公网。
+麦克风（录音）、通知（提醒）、精确闹钟、开机恢复、震动、全屏提醒、网络（MCP 服务开启时局域网/Tailscale 直连，默认关；以及用户主动下载本地小模型时连接 Hugging Face）。录音/转写/数据库全本地，整理默认在本机推理不上传；仅当用户在设置开启「整理大脑」并填令牌时，转写文字（不含音频）才发往用户自有 cir 服务。无账号、无统计；发给 Muse/邮件是用户点按才经所选应用出去；MCP 明文 HTTP 靠令牌+默认关+内网可达控制，不要映射公网。
 
 ## 许可证
 
-TinyASR 代码与模型 Apache-2.0（2026-12-30 核查上游 LICENSE；此前误写 GPL 已更正），Silero VAD MIT。保留来源与许可证声明，注明修改。
+TinyASR 代码与模型 Apache-2.0（2026-12-30 核查上游 LICENSE；此前误写 GPL 已更正），Silero VAD MIT。llama.cpp MIT；Qwen3 模型 Apache-2.0（bartowski imatrix 量化，独立下载不随包分发）。保留来源与许可证声明，注明修改。
 
 ## 限制与已知问题
 
 - 未真机验证（编译+单测通过不等于真机通过）；arm64 only，32 位手机装不了
 - 转写为录后整段（非实时字幕）；段落跳音频按位置比例估算（无逐词时间戳）
-- 本地整理是规则版，不是大模型；搜索是全文关键词，不是语义搜索
+- 本地小模型整理真机性能（耗时/内存/温升）未验证，见 docs/LLM_UPGRADE.md；搜索是全文关键词，不是语义搜索
 - MCP 随 App 前台运行，关 App 即停（后台常驻未做）；明文 HTTP 仅限内网
 - 共享元素转场未做（原生 View 单 Activity 成本高）；图标体系为底栏五图标+文字
 
@@ -154,3 +154,10 @@ MCP 新增工具（Muse 可直接往本软件设提醒）：list_reminders、add
 - 动效统一进 Design：DUR_PAGE/CARD/PRESS/MICRO/EXIT/COUNT 时长与缓动单处定义；页面转场、卡片错峰入场、点击水波纹+缩放、数字滚动（待提醒计数）、标签/空状态 popIn、完成弹跳、删除/完成滑出、撤销条淡入淡出、录音呼吸——全部经 motionEnabled/dur 适配系统减少动态效果（ANIMATOR/TRANSITION 动画缩放为 0 时直接落终态、不呼吸）。
 - 状态巡检：各页空/错误/禁用/成功态核查，补知识库与录音列表空状态；搜索错误重试、详情不存在、整理无正文、设置无备份/无审计、录音权限/存储/中断错误均有明确呈现。
 - 测试：单测共 12 个全过（MemoryDb 迁移、Todo 分组、LocalOrganizer、MotionAndSafety：减少动态判定/提醒推进保钟点/备份路径安全/hex 与大小格式），桌面 JUnit 实跑；全工程 javac（JDK17+android-34）通过。未构建 APK（统一构建）、未真机验证。
+
+## 本地 Qwen3 小模型整理（2026-12-30）
+
+- 双模型分工：TinyASR 只做转写；Qwen3-0.6B Q4_K_M（默认档，约 0.48GB）/ Qwen3-1.7B Q4_K_M（高质量档，约 1.28GB）经 llama.cpp v1.2.0 本地推理，读转写结果生成标题/摘要/要点/标签并抽取行程。模型独立下载（断点续传 + SHA-256 校验 + 原子落盘），不进 APK、不进备份包；设置 → 本地 AI 整理 管理档位与卸载。
+- 数据边界：原文冻结不动；整理稿带版本与引擎来源；每条行程带原文逐字证据，不匹配丢弃；候选逐条确认后才写提醒并调度闹钟，无自动入日历；手动改过的标题/整理稿不被覆盖；默认标题按模型标题事务改名录音文件（失败回滚）。
+- 队列与回退：转写与整理串行执行不抢算力；整理可取消、120 秒超时；未下载/失败/超时/坏 JSON 回退本地规则整理并如实标注。Muse 经 MCP `propose_plan` 提交的候选计划同样只进待确认列表。
+- 详情与盲测验收线见 docs/LLM_UPGRADE.md、docs/LLM_BLIND_TEST.md；真机性能未验证，不得当作已通过。
