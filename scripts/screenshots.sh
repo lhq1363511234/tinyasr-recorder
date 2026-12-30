@@ -170,8 +170,42 @@ shot() { # $1=文件名（不含扩展名） $2=说明
 
 back() { adb shell input keyevent 4 >/dev/null 2>&1; sleep 2; dismiss_dialogs; }
 
+# 等界面出现某文案（轮询 dump，最长 $2 秒）；出现返回 0
+wait_text() { # $1=文案 $2=最长秒
+  local xml="$OUT/.wait.xml" waited=0
+  while [ "$waited" -lt "$2" ]; do
+    if dump_ui "$xml" && grep -q "$1" "$xml"; then return 0; fi
+    sleep 3; waited=$((waited + 3))
+  done
+  return 1
+}
+
 # ---------- 启动 ----------
 adb shell pm clear "$PKG" >/dev/null 2>&1 || true
+# 整理大脑真机链验证：BRAIN_TOKEN 由 workflow secret 注入（不进仓库/日志），
+# 写进 App 的 settings prefs（debug 包 run-as 可写），等同用户在设置页填好保存。
+BRAIN_URL="${BRAIN_URL:-https://xhh.zh.kg}"
+BRAIN_MODEL="${BRAIN_MODEL:-Qwen3.8-Flash}"
+if [ -n "${BRAIN_TOKEN:-}" ]; then
+  log "注入整理大脑配置（地址/模型见 workflow，令牌不打印）"
+  adb shell am start -n "$PKG/.MainActivity" >/dev/null 2>&1; sleep 5
+  adb shell am force-stop "$PKG" >/dev/null 2>&1; sleep 1
+  # XML 转义令牌后经 stdin 写入，避免出现在命令行/日志
+  python3 -c 'import os,xml.sax.saxutils as x; print(x.escape(os.environ["BRAIN_TOKEN"]))' > "$OUT/.tok.xml"
+  adb shell "run-as $PKG mkdir -p shared_prefs" >/dev/null 2>&1 || true
+  { echo '<?xml version="1.0" encoding="utf-8" standalone="yes" ?>'
+    echo '<map>'
+    echo '    <boolean name="remote_brain_enabled" value="true" />'
+    echo "    <string name=\"remote_brain_url\">$BRAIN_URL</string>"
+    printf '    <string name="remote_brain_token">%s</string>\n' "$(cat "$OUT/.tok.xml")"
+    echo "    <string name=\"remote_brain_model\">$BRAIN_MODEL</string>"
+    echo '</map>'
+  } | adb shell "run-as $PKG sh -c 'cat > shared_prefs/settings.xml'" >/dev/null 2>&1 \
+    && log "整理大脑配置已注入" || miss "整理大脑配置注入失败（run-as 不可用？）"
+  rm -f "$OUT/.tok.xml"
+else
+  log "未提供 BRAIN_TOKEN，跳过整理大脑真机链（只拍界面）"
+fi
 adb logcat -c >/dev/null 2>&1 || true
 adb shell am start -n "$PKG/.MainActivity" >/dev/null 2>&1
 sleep 6
@@ -208,7 +242,8 @@ PY
         adb shell input tap $xy >/dev/null 2>&1; sleep 1
         adb shell input text "ScreenshotSeed" >/dev/null 2>&1; sleep 1
         adb shell input keyevent 66 >/dev/null 2>&1; sleep 1
-        adb shell input text "SeedBodyForScreenshotCheckTomorrow" >/dev/null 2>&1; sleep 1
+        # 英文种子带明确相对时间，验整理抽取（adb input 中文不可靠）
+        adb shell input text "Remind%20me%20tomorrow%20at%203pm%20to%20call%20mom.%20First%20test%20of%20organizing." >/dev/null 2>&1; sleep 1
         adb shell input keyevent 4 >/dev/null 2>&1; sleep 1  # 收键盘（可能退一页，下面会校验）
       fi
     fi
@@ -217,13 +252,29 @@ PY
     if tap_needle exact "保存" "保存条目"; then
       seed_ok=1
       shot 03-detail "详情（种子条目）"
-      # 整理页：详情里「本地整理」入口
-      if tap_needle contains "本地整理" "本地整理入口"; then
-        sleep 3
-        shot 04-organize "本地整理页"
+      # 整理链：详情「AI 整理」（大脑已注入）或「本地整理」入口 → 等结果 → 确认保存
+      if tap_needle contains "AI 整理" "AI整理入口" || tap_needle contains "本地整理" "本地整理入口"; then
+        shot 04-organize-running "整理进行中"
+        if wait_text "确认保存" 120; then
+          shot 04b-organize-result "整理结果（确认页）"
+          adb shell input swipe 540 1800 540 700 400 >/dev/null 2>&1; sleep 1
+          shot 04c-organize-events "整理结果（行程候选区）"
+          if tap_needle exact "确认保存" "确认保存整理"; then
+            sleep 2
+            shot 04d-organize-confirm-dialog "确认保存弹窗"
+            tap_needle exact "保存" "弹窗保存" || true
+            sleep 3
+            shot 04e-detail-after-organize "整理保存后详情"
+          else
+            miss "确认保存按钮点不到"
+          fi
+        else
+          miss "整理结果 120 秒未出现（大脑连不上/超时？见截图与 logcat）"
+          shot 04b-organize-timeout "整理超时现场"
+        fi
         back
       else
-        miss "整理页未拍到（详情无本地整理入口）"
+        miss "整理页未拍到（详情无整理入口）"
       fi
       back
     else
@@ -268,6 +319,22 @@ if tap_needle desc "打开设置" "首页设置入口" || tap_needle contains "�
   shot 10-settings "设置页"
   adb shell input swipe 540 1800 540 700 400 >/dev/null 2>&1; sleep 1
   shot 11-settings-brain "设置页（整理大脑配置）"
+  # 测试连接：点到为止，轮询成功/失败文案后截图（令牌框是密码框，截图不露明文）
+  if [ -n "${BRAIN_TOKEN:-}" ]; then
+    if tap_needle exact "测试连接" "测试连接按钮"; then
+      if wait_text "连接成功" 60; then log "测试连接成功"; else log "测试连接未见成功文案，见截图"; fi
+      shot 11b-settings-brain-test "整理大脑测试连接结果"
+    else
+      # 按钮可能在屏外，再滑一屏找
+      adb shell input swipe 540 1800 540 700 400 >/dev/null 2>&1; sleep 1
+      if tap_needle exact "测试连接" "测试连接按钮（下滑后）"; then
+        wait_text "连接成功" 60 || true
+        shot 11b-settings-brain-test "整理大脑测试连接结果"
+      else
+        miss "测试连接按钮点不到"
+      fi
+    fi
+  fi
   adb shell input swipe 540 1800 540 600 400 >/dev/null 2>&1; sleep 1
   shot 12-settings-scroll "设置页（下半，备份区）"
   back
