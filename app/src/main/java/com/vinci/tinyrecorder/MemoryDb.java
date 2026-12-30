@@ -25,7 +25,8 @@ import java.util.List;
  *   再不支持则不建 FTS、搜索回退 LIKE（searchIds 返回 null 表示回退）。
  */
 public final class MemoryDb {
-    public static final int SCHEMA_VERSION = 2;
+    // v3（本地小模型升级）：extracted_events 候选行程表 + entries.title_manual 手动标题标记
+    public static final int SCHEMA_VERSION = 3;
 
     private MemoryDb() {}
 
@@ -34,6 +35,7 @@ public final class MemoryDb {
         db.execSQL("CREATE TABLE IF NOT EXISTS schema_meta(key TEXT PRIMARY KEY, value TEXT)");
         int version = metaInt(db, "schema_version", 1);
         if (version >= SCHEMA_VERSION) {
+            ensureV3(db); // v3 表/列自愈（幂等）
             ensureFts(db); // FTS 触发器/索引自愈（幂等）
             return;
         }
@@ -42,6 +44,7 @@ public final class MemoryDb {
         try {
             createTables(db);
             backfill(db);
+            ensureV3(db);
             putMeta(db, "schema_version", String.valueOf(SCHEMA_VERSION));
             putMeta(db, "migrated_at", String.valueOf(System.currentTimeMillis()));
             db.setTransactionSuccessful();
@@ -49,6 +52,30 @@ public final class MemoryDb {
             db.endTransaction();
         }
         ensureFts(db);
+    }
+
+    /**
+     * v3 只增不改：
+     * - extracted_events：模型/MCP 抽取的候选行程，用户逐条确认后才写 reminders；
+     *   status=pending/confirmed/dismissed，确认前 reminders 新增数必须为 0。
+     * - entries.title_manual：用户手动改过的标题标记，自动改名永不覆盖。
+     */
+    static void ensureV3(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS extracted_events("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,"
+                + "title TEXT NOT NULL, start_at INTEGER, end_at INTEGER,"
+                + "location TEXT, note TEXT, evidence TEXT, confidence REAL DEFAULT 0,"
+                + "status TEXT NOT NULL DEFAULT 'pending', origin TEXT,"
+                + "reminder_id INTEGER DEFAULT 0, created INTEGER, updated INTEGER)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_extracted_entry "
+                + "ON extracted_events(entry_id, status)");
+        boolean hasManual = false;
+        Cursor pc = db.rawQuery("PRAGMA table_info(entries)", null);
+        while (pc.moveToNext()) if ("title_manual".equals(pc.getString(1))) hasManual = true;
+        pc.close();
+        if (!hasManual)
+            db.execSQL("ALTER TABLE entries ADD COLUMN title_manual INTEGER DEFAULT 0");
     }
 
     static void createTables(SQLiteDatabase db) {

@@ -24,7 +24,7 @@ public class MainActivity extends Activity {
     List<Long> kbIds = new ArrayList<>(); MediaPlayer player; String playingPath;
     java.net.ServerSocket mcpServer; volatile boolean mcpRunning; static final int MCP_PORT = 8765;
     LinearLayout recCatRow, kbCatRow; long recFilterCat = -1, kbFilterCat = -1; // -1=全部 0=未分类 >0=分类id
-    Design.Palette pal; HomePage homePage; DetailPage detailPage; SearchPage searchPage; SettingsPage settingsPage; OrganizePage organizePage; int curPage = 3, prevPage = 3; // 页: 0录音 1知识库 2日历 3首页 4详情 5搜索 6设置 7本地整理
+    Design.Palette pal; HomePage homePage; DetailPage detailPage; SearchPage searchPage; SettingsPage settingsPage; OrganizePage organizePage; EventConfirmPage eventConfirmPage; int curPage = 3, prevPage = 3; // 页: 0录音 1知识库 2日历 3首页 4详情 5搜索 6设置 7本地整理 8行程确认
     LinearLayout[] navCells = new LinearLayout[4]; ImageView[] navIcons = new ImageView[4]; TextView[] navLabels = new TextView[4];
     java.util.List<Long> recMarks = new ArrayList<>(); // 录音打点（毫秒，相对录音时长）
 
@@ -106,6 +106,7 @@ public class MainActivity extends Activity {
             public void onEmail(String t, long c, String b) { emailToMuse(t, c, b); }
             public void onReminder(long id, String t) { editReminder(-1, id, t); }
             public void onOrganize(long id) { prevPage = 4; organizePage.show(id); showPageForce(7); }
+            public void onConfirmEvents(long id) { prevPage = 4; eventConfirmPage.show(id); showPageForce(8); }
             public void onOpenEntry(long id) { showEntry(id); }
             public void onChanged() { refreshKb(searchEt.getText().toString().trim()); if (homePage != null) homePage.refresh(); if (searchPage != null) searchPage.refresh(); }
             public String categoryName(long id) { return MainActivity.this.categoryName(id); }
@@ -234,6 +235,14 @@ public class MainActivity extends Activity {
         });
         organizePage.root.setVisibility(View.GONE);
         frame.addView(organizePage.root);
+        // --- 行程确认页：候选逐条确认后才写 reminders ---
+        eventConfirmPage = new EventConfirmPage(this, db, pal, new EventConfirmPage.Actions() {
+            public void onBack() { showPageForce(prevPage); if (prevPage == 4) detailPage.show(detailPage.currentEntryId()); }
+            public void onChanged() { refreshCalendar(); if (homePage != null) homePage.refresh(); }
+            public void toast(String t) { MainActivity.this.toast(t); }
+        });
+        eventConfirmPage.root.setVisibility(View.GONE);
+        frame.addView(eventConfirmPage.root);
 
         addBtn.setOnClickListener(v -> editEntry(-1));
         expBtn.setOnClickListener(v -> exportKb());
@@ -393,7 +402,8 @@ public class MainActivity extends Activity {
             return;
         }
         transcribing = true; recordPage.showTranscribing();
-        new Thread(() -> {
+        // 转写与 LLM 共用串行队列：永不同时高负载推理
+        AutoOrganizer.submitInference(() -> {
             float[] floats = new float[pcm.length / 2];
             for (int i = 0; i < floats.length; i++) floats[i] = (short)(pcm[2*i] | (pcm[2*i+1] << 8)) / 32768f;
             String text = transcribePcm(floats);
@@ -405,7 +415,7 @@ public class MainActivity extends Activity {
                 marks = mb.toString(); }
             long entryId = saveTranscription(wav, title, text, marks);
             ui.post(() -> afterTranscribe(title, now, text, wav, entryId));
-        }).start();
+        });
     }
 
     // ---------- 转写全链：诊断 / 空结果重试 / 原文冻结入库 ----------
@@ -491,6 +501,19 @@ public class MainActivity extends Activity {
         } else {
             toast("已转写并入库");
             promptSendToMuse(title, createdMs, text);
+            // 原文已保存、UI 已刷新，再后台异步整理（串行队列，失败回退规则引擎）
+            if (entryId > 0 && AutoOrganizer.autoEnabled(this)) {
+                toast(AutoOrganizer.activeEngineLabel(this) + " 整理中…");
+                AutoOrganizer.organizeAndSave(this, db, entryId, (result, fromLlm, failure) ->
+                    ui.post(() -> {
+                        int pending = OrganizeStore.pendingCount(db, entryId);
+                        toast("已整理（" + RemoteOrganizer.engineLabel(result.origin) + "）"
+                                + (pending > 0 ? "，" + pending + " 条行程待确认" : "")
+                                + (failure != null ? "；" + failure : ""));
+                        refreshKb(""); if (homePage != null) homePage.refresh();
+                        if (curPage == 4) detailPage.show(entryId);
+                    }));
+            }
         }
     }
     void writeWav(File f, byte[] pcm) throws IOException {
@@ -544,7 +567,7 @@ public class MainActivity extends Activity {
     void retranscribe(File f, long refreshEntryId) {
         if (transcribing) { toast("正在转写，稍等"); return; }
         transcribing = true; recordPage.showTranscribing();
-        new Thread(() -> {
+        AutoOrganizer.submitInference(() -> {
             try {
                 byte[] all = readAll(new FileInputStream(f)); int off = 44;
                 float[] floats = new float[Math.max(0,(all.length-off)/2)];
@@ -555,7 +578,7 @@ public class MainActivity extends Activity {
                 long entryId = saveTranscription(f, title, text, null);
                 ui.post(() -> afterTranscribe(title, now, text, f, entryId > 0 ? entryId : refreshEntryId));
             } catch (IOException e) { ui.post(() -> { transcribing = false; recordPage.showIdle("准备好了"); recordPage.showError("读取录音失败"); }); }
-        }).start();
+        });
     }
 
     // ---------- knowledge base ----------
@@ -878,6 +901,7 @@ public class MainActivity extends Activity {
         if (curPage == 5) { showPageForce(3); return; }
         if (curPage == 6) { showPageForce(3); return; }
         if (curPage == 7) { showPageForce(prevPage); return; }
+        if (curPage == 8) { showPageForce(prevPage); if (prevPage == 4) detailPage.show(detailPage.currentEntryId()); return; }
         if (curPage != 3) { showPage(3); return; }
         super.onBackPressed();
     }
@@ -891,7 +915,8 @@ public class MainActivity extends Activity {
         if (searchPage != null) searchPage.root.setVisibility(p == 5 ? View.VISIBLE : View.GONE);
         if (settingsPage != null) settingsPage.root.setVisibility(p == 6 ? View.VISIBLE : View.GONE);
         if (organizePage != null) organizePage.root.setVisibility(p == 7 ? View.VISIBLE : View.GONE);
-        View cur = p == 0 ? recordPage.root : p == 1 ? pageKb : p == 2 ? todoPage.root : p == 4 ? detailPage.root : p == 5 ? searchPage.root : p == 6 ? settingsPage.root : p == 7 ? organizePage.root : homePage.root;
+        if (eventConfirmPage != null) eventConfirmPage.root.setVisibility(p == 8 ? View.VISIBLE : View.GONE);
+        View cur = p == 0 ? recordPage.root : p == 1 ? pageKb : p == 2 ? todoPage.root : p == 4 ? detailPage.root : p == 5 ? searchPage.root : p == 6 ? settingsPage.root : p == 7 ? organizePage.root : p == 8 ? eventConfirmPage.root : homePage.root;
         Design.pageIn(cur);
         // 底部导航选中态：品牌胶囊底 + 青绿图标/文字，其余灰阶
         int[] navPages = {3,1,2,0};
@@ -1238,6 +1263,8 @@ public class MainActivity extends Activity {
         t.put(toolDef("complete_reminder","标记提醒完成并取消闹钟",new String[][]{{"id","integer","提醒 id"}},new String[]{"id"}));
         t.put(toolDef("delete_reminder","删除提醒/日程并取消闹钟",new String[][]{{"id","integer","提醒 id"}},new String[]{"id"}));
         t.put(toolDef("list_events","按日期范围查日程/提醒，from/to 用 yyyy-MM-dd 或毫秒",new String[][]{{"from","string","起始日期 yyyy-MM-dd"},{"to","string","结束日期 yyyy-MM-dd（含当天）"}},new String[]{"from","to"}));
+        t.put(toolDef("propose_plan","提交候选计划（多天路线/复杂安排）：只进入待确认列表，用户在 App 内逐条确认后才写提醒，绝不直接入日历。items 为 JSON 数组字符串，每项 {title,time(yyyy-MM-dd HH:mm，可空),location,note,evidence,confidence}；evidence 须为该条目原文逐字片段，否则该项被丢弃",new String[][]{{"entry_id","integer","关联知识库条目 id"},{"items","string","候选事项 JSON 数组字符串"}},new String[]{"entry_id","items"}));
+        t.put(toolDef("list_pending_events","列待确认候选行程（本地小模型抽取或 propose_plan 提交，尚未写提醒）",new String[][]{{"entry_id","integer","可选，条目 id，不填列全部"}},new String[]{}));
         return t;
     }
     Object callTool(String name, JSONObject a) throws Exception {
@@ -1335,8 +1362,82 @@ public class MainActivity extends Activity {
                 long from = parseDayArg(a.getString("from")), to = parseDayArg(a.getString("to"));
                 if (from < 0 || to < 0) throw new Exception("from/to 需 yyyy-MM-dd");
                 return toolListReminders(true, from, to + 86400000L); }
+            case "propose_plan": return toolProposePlan(a);
+            case "list_pending_events": return toolListPending(a.optLong("entry_id", 0));
             default: throw new Exception("未知工具: " + name);
         }
+    }
+    /** Muse 候选计划：只进 extracted_events pending，用户确认前 reminders 零新增。 */
+    JSONObject toolProposePlan(JSONObject a) throws Exception {
+        long entryId = a.getLong("entry_id");
+        String source = "";
+        Cursor ec = db.rawQuery("SELECT body FROM entries WHERE id=?",
+                new String[]{String.valueOf(entryId)});
+        if (!ec.moveToFirst()) { ec.close(); throw new Exception("条目不存在"); }
+        source = ec.getString(0) == null ? "" : ec.getString(0);
+        ec.close();
+        Cursor tc = db.rawQuery("SELECT raw_text FROM transcripts WHERE entry_id=?",
+                new String[]{String.valueOf(entryId)});
+        if (tc.moveToFirst() && tc.getString(0) != null && !tc.getString(0).trim().isEmpty())
+            source = tc.getString(0);
+        tc.close();
+        JSONArray items = new JSONArray(a.getString("items"));
+        OrganizeTypes.Result r = new OrganizeTypes.Result();
+        r.origin = "mcp-claude";
+        int dropped = 0;
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject it = items.optJSONObject(i);
+            if (it == null) { dropped++; continue; }
+            String title = it.optString("title", "").trim();
+            String evidence = it.optString("evidence", "").trim();
+            if (title.isEmpty() || evidence.length() < 4 || !source.contains(evidence)) {
+                dropped++; continue; // 无逐字证据不进确认列表
+            }
+            long start = OutputValidator.parseTime(it.optString("time", ""));
+            double conf = Math.max(0, Math.min(1, it.optDouble("confidence", 0.8)));
+            if (start > 0) {
+                OrganizeTypes.Event e = new OrganizeTypes.Event();
+                e.title = title; e.startAt = start;
+                e.endAt = OutputValidator.parseTime(it.optString("end", ""));
+                if (e.endAt <= start) e.endAt = -1;
+                String loc = it.optString("location", "").trim();
+                e.location = (!loc.isEmpty() && source.contains(loc)) ? loc : "";
+                e.note = it.optString("note", "").trim();
+                e.evidence = evidence; e.confidence = conf;
+                r.events.add(e);
+            } else {
+                OrganizeTypes.Todo t = new OrganizeTypes.Todo();
+                t.title = title; t.evidence = evidence; t.confidence = conf;
+                r.todos.add(t);
+            }
+        }
+        int added = OrganizeStore.saveCandidates(db, entryId, r);
+        MemoryDb.audit(db, "mcp", "propose_plan", "entry:" + entryId,
+                "pending+" + added + " dropped:" + dropped);
+        ui.post(() -> { refreshCalendar(); if (homePage != null) homePage.refresh(); });
+        return new JSONObject().put("pending_added", added).put("dropped", dropped)
+                .put("note", "候选已进入待确认列表，用户在 App 详情页逐条确认后才写提醒");
+    }
+    JSONArray toolListPending(long entryId) throws Exception {
+        JSONArray arr = new JSONArray();
+        String sql = "SELECT id,entry_id,title,start_at,location,note,evidence,confidence,origin"
+                + " FROM extracted_events WHERE status='pending'"
+                + (entryId > 0 ? " AND entry_id=?" : "") + " ORDER BY (start_at IS NULL),start_at,id";
+        Cursor c = entryId > 0
+                ? db.rawQuery(sql, new String[]{String.valueOf(entryId)})
+                : db.rawQuery(sql, null);
+        while (c.moveToNext()) {
+            JSONObject o = new JSONObject();
+            o.put("id", c.getLong(0)); o.put("entry_id", c.getLong(1));
+            o.put("title", c.getString(2));
+            o.put("time", c.isNull(3) ? JSONObject.NULL : Reminders.fmt(c.getLong(3)));
+            o.put("location", c.getString(4)); o.put("note", c.getString(5));
+            o.put("evidence", c.getString(6)); o.put("confidence", c.getDouble(7));
+            o.put("origin", c.getString(8));
+            arr.put(o);
+        }
+        c.close();
+        return arr;
     }
     JSONObject entryJson(Cursor c, boolean full) throws Exception {
         JSONObject o = new JSONObject();

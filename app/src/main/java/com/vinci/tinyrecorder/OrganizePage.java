@@ -70,10 +70,15 @@ public final class OrganizePage {
     public boolean enabled() { return prefs().getBoolean("local_organize_enabled", true); }
 
     // ---------- 单条整理 ----------
+    private volatile boolean userCancelled;
+
     public void show(long id) {
         entryId = id;
+        userCancelled = false;
         content.removeAllViews();
-        content.addView(backRow("本地规则整理"));
+        boolean structured = AutoOrganizer.structuredEngineReady(ctx);
+        String engineLabel = AutoOrganizer.activeEngineLabel(ctx);
+        content.addView(backRow(structured ? "AI 整理" : "本地规则整理"));
         if (!enabled()) {
             content.addView(Design.emptyState(ctx, pal,
                     "本地规则整理已在设置里关闭。去设置 → AI 整理 打开后可用。", null, null));
@@ -100,14 +105,25 @@ public final class OrganizePage {
         final long fCat = catId;
 
         content.addView(Design.text(ctx, pal, title.isEmpty() ? "无题" : title, 20, pal.text, true));
-        // 标题已是「本地规则整理」，说明不再重复引擎名
-        content.addView(spaced(Design.caption(ctx, pal,
-                "在本机分析，不上传；结果只是建议，可改，确认后才保存，原文不动。"), 6));
+        boolean brain = RemoteOrganizer.config(ctx).active();
+        content.addView(spaced(Design.caption(ctx, pal, brain
+                ? "引擎：" + engineLabel + "。转写文字发给 cir 整理（不发音频）；"
+                        + "结果只是建议，可改，确认后才保存，原文不动。连不上自动回退本地。"
+                : structured
+                ? "引擎：" + engineLabel + "，在本机分析，不上传；"
+                        + "结果只是建议，可改，确认后才保存，原文不动。"
+                : "当前用本地规则整理（无云、无大模型）。去设置 → 整理大脑填令牌，"
+                        + "或下载本地小模型。结果只是建议，可改，确认后才保存，原文不动。"), 6));
         if (source.trim().isEmpty()) {
             content.addView(spaced(Design.emptyState(ctx, pal, "这条记录还没有正文/转写，没什么可整理的。", "返回", act::onBack), 16));
             return;
         }
 
+        if (structured) {
+            showLlmRunning(id, fTitle, fTags);
+            Design.pageIn(root);
+            return;
+        }
         // 真实处理阶段：逐步执行并展示（每步都是真计算，不是假动画）
         LinearLayout stageBox = Design.card(ctx, pal);
         content.addView(spaced(stageBox, 16));
@@ -326,6 +342,204 @@ public final class OrganizePage {
             }
         }
         c.close();
+    }
+
+
+    // ---------- 本地小模型整理（手动触发：只算不存，确认才落库） ----------
+    private void showLlmRunning(long id, String title, String curTags) {
+        boolean brain = RemoteOrganizer.config(ctx).active();
+        LinearLayout card = Design.card(ctx, pal);
+        card.addView(Design.text(ctx, pal,
+                AutoOrganizer.activeEngineLabel(ctx) + " 整理中…", 16, pal.text, true));
+        TextView progress = Design.caption(ctx, pal, brain
+                ? "正在 cir 上生成标题/摘要/要点/标签并抽取行程，最长 180 秒。"
+                        + "可以离开本页，整理在后台继续，详情页能看到状态。"
+                : "正在本机生成标题/摘要/要点/标签并抽取行程，最长 120 秒。"
+                        + "整理与转写串行执行，不会同时占用算力。");
+        card.addView(spaced(progress, 6));
+        final long startedAt = System.currentTimeMillis();
+        final Runnable[] ticker = new Runnable[1];
+        ticker[0] = () -> {
+            if (entryId != id || userCancelled) return;
+            long sec = (System.currentTimeMillis() - startedAt) / 1000;
+            progress.setText((brain
+                    ? "正在 cir 上整理…已用 " + sec + " 秒（最长 180 秒，14B 后台生成较慢）。"
+                            + "可以离开本页，详情页能看到状态。"
+                    : "正在本机整理…已用 " + sec + " 秒（最长 120 秒）。"));
+            ui.postDelayed(ticker[0], 1000);
+        };
+        ui.postDelayed(ticker[0], 1000);
+        Button cancel = Design.ghostButton(ctx, pal, "取消整理");
+        cancel.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
+        cancel.setOnClickListener(v -> {
+            userCancelled = true;
+            AutoOrganizer.cancelCurrent();
+            act.toast("正在取消…");
+        });
+        card.addView(spaced(cancel, 12));
+        content.addView(spaced(card, 16));
+        AutoOrganizer.organizeManual(ctx, db, id, (result, fromLlm, failure) -> ui.post(() -> {
+            if (entryId != id) return; // 用户已离开这条
+            if (userCancelled) {
+                content.removeAllViews();
+                content.addView(backRow("AI 整理"));
+                content.addView(spaced(Design.emptyState(ctx, pal,
+                        "整理已取消，原文与已有整理稿未改动。", "重新整理", () -> show(id)), 16));
+                return;
+            }
+            showStructuredResult(id, title, curTags, result, fromLlm, failure);
+        }));
+    }
+
+    private void showStructuredResult(long id, String title, String curTags,
+                                      OrganizeTypes.Result r, boolean fromLlm,
+                                      String failure) {
+        content.removeAllViews();
+        content.addView(backRow(fromLlm ? "AI 整理" : "本地规则整理（回退）"));
+        content.addView(Design.text(ctx, pal, title.isEmpty() ? "无题" : title, 20, pal.text, true));
+        content.addView(spaced(Design.caption(ctx, pal, fromLlm
+                ? "引擎：" + RemoteOrganizer.engineLabel(r.origin)
+                        + (failure != null ? "（" + failure + "）" : "")
+                        + "。以下全部可编辑，点「确认保存」才写入；行程逐条勾选，确认后才设提醒。"
+                        + (r.droppedEvents + r.droppedTodos > 0
+                            ? "已丢弃 " + (r.droppedEvents + r.droppedTodos)
+                                    + " 条证据不匹配的事项。" : "")
+                : "AI 引擎不可用（" + failure + "），已回退本地规则整理，如实标注。"
+                        + "以下全部可编辑，确认后才保存。"), 6));
+        Button retry = Design.ghostButton(ctx, pal, "重新整理");
+        retry.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
+        retry.setOnClickListener(v -> show(id));
+        content.addView(spaced(retry, 10));
+
+        EditText titleEt = section(content, "标题（默认标题将同步改名录音文件）",
+                r.title, 1, "没生成标题，可手动写");
+        EditText summaryEt = section(content, "摘要", r.summary, 2, "没提取到摘要，可手动写");
+        EditText keysEt = section(content, "核心要点（一行一条）",
+                String.join("\n", r.keyPoints), 4, "没筛选出要点");
+        List<String> todoTitles = new ArrayList<>();
+        for (OrganizeTypes.Todo t : r.todos) todoTitles.add(t.title);
+        EditText todosEt = section(content, "待办（无明确时间，一行一条）",
+                String.join("\n", todoTitles), 4, "没识别到待办");
+        EditText keywordsEt = section(content, "关键词", String.join(" ", r.tags), 1, "没推荐出关键词");
+
+        boolean mergeDefault = prefs().getBoolean("organize_merge_tags", true);
+        CheckBox mergeTags = new CheckBox(ctx);
+        mergeTags.setText("把关键词合并进标签（现有：" + (curTags.trim().isEmpty() ? "无" : curTags.trim()) + "）");
+        mergeTags.setTextColor(pal.text);
+        mergeTags.setChecked(mergeDefault);
+        content.addView(spaced(mergeTags, 16));
+
+        // 行程候选：逐条勾选（低置信/过去/重复默认不勾，冲突标黄），确认保存时勾选的才入提醒
+        List<CheckBox> eventChecks = new ArrayList<>();
+        if (!r.events.isEmpty()) {
+            content.addView(sectionHead("行程事项（勾选的确认后设提醒，未勾选的留待确认）"));
+            for (OrganizeTypes.Event e : r.events) {
+                LinearLayout card = Design.card(ctx, pal);
+                LinearLayout head = new LinearLayout(ctx);
+                head.setOrientation(LinearLayout.HORIZONTAL);
+                head.setGravity(Gravity.CENTER_VERTICAL);
+                CheckBox cb = new CheckBox(ctx);
+                cb.setChecked(e.defaultChecked);
+                cb.setContentDescription("确认行程：" + e.title);
+                eventChecks.add(cb);
+                head.addView(cb);
+                TextView tv = Design.text(ctx, pal, e.title, 15, pal.text, true);
+                tv.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+                head.addView(tv);
+                card.addView(head);
+                card.addView(spaced(Design.text(ctx, pal, "🕐 " + Reminders.fmt(e.startAt)
+                        + (e.endAt > e.startAt ? " – " + Reminders.fmt(e.endAt) : ""),
+                        14, e.past ? pal.error : pal.text, e.past), 6));
+                if (!e.location.isEmpty())
+                    card.addView(spaced(Design.caption(ctx, pal, "地点：" + e.location), 4));
+                if (e.conflict)
+                    card.addView(spaced(Design.text(ctx, pal,
+                            "⚠ 与已有提醒相差 30 分钟内，可能冲突", 13, pal.warning, false), 4));
+                if (e.duplicate)
+                    card.addView(spaced(Design.text(ctx, pal,
+                            "⚠ 与已有提醒同名同刻，疑似重复（默认不勾选）", 13, pal.warning, false), 4));
+                if (e.confidence < OutputValidator.MIN_CONFIDENCE_CHECKED)
+                    card.addView(spaced(Design.text(ctx, pal,
+                            "低置信度（默认不勾选）", 13, pal.warning, false), 4));
+                if (!e.evidence.isEmpty())
+                    card.addView(spaced(Design.caption(ctx, pal,
+                            "原文证据：「" + e.evidence + "」"), 6));
+                content.addView(spaced(card, 10));
+            }
+        }
+
+        LinearLayout ops = new LinearLayout(ctx);
+        ops.setOrientation(LinearLayout.HORIZONTAL);
+        Button save = Design.primaryButton(ctx, pal, "确认保存");
+        save.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        save.setOnClickListener(v -> confirmSaveStructured(id, r, titleEt, summaryEt, keysEt,
+                todosEt, keywordsEt, mergeTags.isChecked(), eventChecks));
+        ops.addView(save);
+        Button cancel = Design.ghostButton(ctx, pal, "不保存");
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, -2, 1);
+        clp.leftMargin = Design.dp(ctx, 8);
+        cancel.setLayoutParams(clp);
+        cancel.setOnClickListener(v -> act.onBack());
+        ops.addView(cancel);
+        content.addView(spaced(ops, 24));
+        content.addView(spaced(Design.caption(ctx, pal,
+                "保存只写整理字段（带版本）与勾选行程的提醒，原始转写与正文不会被改动。"), 8));
+        Design.pageIn(root);
+    }
+
+    private void confirmSaveStructured(long id, OrganizeTypes.Result r, EditText titleEt,
+                                       EditText summaryEt, EditText keysEt, EditText todosEt,
+                                       EditText keywordsEt, boolean mergeTags,
+                                       List<CheckBox> eventChecks) {
+        int checked = 0;
+        for (CheckBox cb : eventChecks) if (cb.isChecked()) checked++;
+        final int fChecked = checked;
+        Design.dialog(ctx).setTitle("确认保存整理结果？")
+                .setMessage("将写入：摘要 / 要点 / 待办 / 关键词（整理字段，带版本，来源 "
+                        + r.origin + "）"
+                        + (mergeTags ? "\n关键词合并进标签" : "")
+                        + (fChecked > 0 ? "\n勾选的 " + fChecked + " 条行程写入提醒" : "")
+                        + "\n未勾选行程与无时间待办留待确认，不入日历。"
+                        + "\n\n原始转写与正文不动。")
+                .setPositiveButton("保存", (d, w) -> {
+                    OrganizeStore.saveNote(db, id, "summary",
+                            summaryEt.getText().toString().trim(), r.origin, false);
+                    OrganizeStore.saveNote(db, id, "keypoints",
+                            keysEt.getText().toString().trim(), r.origin, false);
+                    OrganizeStore.saveNote(db, id, "todos",
+                            todosEt.getText().toString().trim(), r.origin, false);
+                    String keywords = keywordsEt.getText().toString().trim();
+                    OrganizeStore.saveNote(db, id, "keywords", keywords, r.origin, false);
+                    if (mergeTags && !keywords.isEmpty())
+                        OrganizeStore.mergeTags(db, id,
+                                java.util.Arrays.asList(MemoryDb.splitTags(keywords)));
+                    // 候选先全部入 pending，再把勾选的逐条确认成提醒（唯一入口）
+                    OrganizeStore.saveCandidates(db, id, r);
+                    int confirmed = 0;
+                    List<OrganizeTypes.Event> pending =
+                            OrganizeStore.pendingCandidates(db, id);
+                    for (int i = 0; i < r.events.size() && i < eventChecks.size(); i++) {
+                        if (!eventChecks.get(i).isChecked()) continue;
+                        OrganizeTypes.Event src = r.events.get(i);
+                        for (OrganizeTypes.Event p : pending) {
+                            if (p.title.equals(src.title) && p.startAt == src.startAt) {
+                                if (OrganizeStore.confirmCandidate(ctx, db, p, "user") > 0)
+                                    confirmed++;
+                                break;
+                            }
+                        }
+                    }
+                    String newTitle = titleEt.getText().toString().trim();
+                    if (!newTitle.isEmpty())
+                        RecordingRenameService.renameEntry(db, id, newTitle);
+                    MemoryDb.audit(db, r.origin, "organize_manual", "entry:" + id,
+                            "saved confirmed:" + confirmed);
+                    act.toast(confirmed > 0
+                            ? "整理已保存，已设 " + confirmed + " 条提醒" : "整理结果已保存");
+                    act.onChanged();
+                    act.onOpenEntry(id);
+                })
+                .setNegativeButton("再改改", null).show();
     }
 
     // ---------- 今日总结（首页 AI 入口，本地生成） ----------

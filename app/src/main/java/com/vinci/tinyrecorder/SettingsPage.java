@@ -8,6 +8,9 @@ import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.*;
@@ -84,7 +87,8 @@ public final class SettingsPage {
 
         idx = section(idx, "外观", themeCard());
         idx = section(idx, "录音", recordingCard());
-        idx = section(idx, "AI 整理（本地规则）", aiCard());
+        idx = section(idx, "整理大脑（cir）", brainCard());
+        idx = section(idx, "本地 AI 整理", aiCard());
         idx = section(idx, "数据与模型", dataCard());
         idx = section(idx, "通知与权限", permissionCard());
         idx = section(idx, "Muse / MCP 授权", mcpCard());
@@ -186,20 +190,311 @@ public final class SettingsPage {
         return box;
     }
 
-    // ---------- AI 整理（模块7：本地规则，无云无大模型） ----------
+
+    // ---------- 整理大脑（cir 远程 14B，OpenAI 兼容） ----------
+    private EditText brainUrlEt, brainTokenEt, brainModelEt;
+    private TextView brainStatusTv;
+
+    private View brainCard() {
+        LinearLayout card = Design.card(ctx, p);
+        RemoteOrganizer.Config cfg = RemoteOrganizer.config(ctx);
+        String state = !cfg.configured() ? "未配置（填令牌后可用）"
+                : cfg.enabled ? "已启用 · " + cfg.model : "已配置 · 未启用";
+        card.addView(row("引擎状态", state));
+        long lastTest = prefs().getLong(RemoteOrganizer.KEY_LAST_TEST, 0);
+        if (lastTest > 0) {
+            boolean ok = prefs().getBoolean(RemoteOrganizer.KEY_LAST_TEST_OK, false);
+            card.addView(Design.caption(ctx, p, "最近测试连接："
+                    + new SimpleDateFormat("MM-dd HH:mm", Locale.US).format(new Date(lastTest))
+                    + (ok ? " · 成功 ✓" : " · 失败")));
+        }
+        card.addView(Design.caption(ctx, p,
+                "转写后把文字（不发音频）发给 cir 上的大模型整理：起标题并改名、摘要、"
+                + "要点、标签、行程/待办抽取。行程仍须逐条确认才入日历，原文不动。"
+                + "cir 关机或连不上时自动回退本地小模型/本地规则并如实标注。"
+                + "令牌只存本机，不进备份与导出。"));
+        card.addView(Design.divider(ctx, p));
+        card.addView(toggleRow("启用整理大脑",
+                "关掉则只用本地小模型/规则，不发送任何文字",
+                RemoteOrganizer.KEY_ENABLED, false));
+        card.addView(Design.divider(ctx, p));
+        brainUrlEt = brainField(card, "服务地址", cfg.baseUrl.isEmpty()
+                ? RemoteOrganizer.DEFAULT_BASE_URL : cfg.baseUrl, false,
+                "https://llm.opctoai.xyz");
+        brainTokenEt = brainField(card, "令牌（api-key）", cfg.token, true,
+                "填 cir 上 api-key.txt 的内容");
+        brainModelEt = brainField(card, "模型名", cfg.model, false,
+                RemoteOrganizer.DEFAULT_MODEL);
+        brainStatusTv = Design.caption(ctx, p, "");
+        brainStatusTv.setVisibility(View.GONE);
+        card.addView(brainStatusTv);
+        LinearLayout btns = new LinearLayout(ctx);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        btns.setPadding(0, Design.dp(ctx, Design.GAP_M), 0, 0);
+        Button save = Design.primaryButton(ctx, p, "保存配置");
+        save.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        save.setOnClickListener(v -> saveBrainConfig(true));
+        btns.addView(save);
+        Button test = Design.ghostButton(ctx, p, "测试连接");
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, -2, 1);
+        tlp.leftMargin = Design.dp(ctx, Design.GAP_S);
+        test.setLayoutParams(tlp);
+        test.setOnClickListener(v -> testBrain(test));
+        btns.addView(test);
+        card.addView(btns);
+        if (cfg.configured()) {
+            Button clear = Design.ghostButton(ctx, p, "清除令牌");
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+            clp.topMargin = Design.dp(ctx, Design.GAP_S);
+            clear.setLayoutParams(clp);
+            clear.setOnClickListener(v -> Design.dialog(ctx)
+                    .setTitle("清除令牌？")
+                    .setMessage("清除后整理大脑不可用，自动回退本地整理。地址与模型名保留。")
+                    .setPositiveButton("清除", (d, w) -> {
+                        prefs().edit().remove(RemoteOrganizer.KEY_TOKEN)
+                                .putBoolean(RemoteOrganizer.KEY_ENABLED, false).apply();
+                        actions.toast("令牌已清除");
+                        refresh();
+                    })
+                    .setNegativeButton("取消", null).show());
+            card.addView(clear);
+        }
+        return card;
+    }
+
+    private EditText brainField(LinearLayout card, String label, String value,
+                                boolean password, String hint) {
+        TextView l = Design.text(ctx, p, label, 14, p.text, true);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(-1, -2);
+        llp.topMargin = Design.dp(ctx, Design.GAP_M);
+        llp.bottomMargin = Design.dp(ctx, 4);
+        l.setLayoutParams(llp);
+        card.addView(l);
+        EditText et = new EditText(ctx);
+        et.setText(value == null ? "" : value);
+        et.setHint(hint);
+        et.setSingleLine(true);
+        et.setTextSize(15);
+        et.setTextColor(p.text);
+        et.setHintTextColor(p.text2);
+        et.setBackground(Design.rounded(p.surface, Design.RADIUS_INPUT, ctx));
+        int pad = Design.dp(ctx, 12);
+        et.setPadding(pad, pad, pad, pad);
+        et.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
+        et.setContentDescription(label);
+        if (password)
+            et.setInputType(InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        else
+            et.setInputType(InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_VARIATION_URI);
+        card.addView(et);
+        return et;
+    }
+
+    /** 保存三项配置；返回是否配置完整（地址合法且令牌非空）。 */
+    private boolean saveBrainConfig(boolean toastIt) {
+        String url = RemoteOrganizer.normalizeBaseUrl(brainUrlEt.getText().toString());
+        String token = brainTokenEt.getText().toString().trim();
+        String model = brainModelEt.getText().toString().trim();
+        if (url.isEmpty()) {
+            actions.toast("地址不合法，应以 https:// 开头");
+            return false;
+        }
+        prefs().edit()
+                .putString(RemoteOrganizer.KEY_URL, url)
+                .putString(RemoteOrganizer.KEY_TOKEN, token)
+                .putString(RemoteOrganizer.KEY_MODEL,
+                        model.isEmpty() ? RemoteOrganizer.DEFAULT_MODEL : model)
+                .apply();
+        if (toastIt)
+            actions.toast(token.isEmpty() ? "已保存（还没填令牌）" : "整理大脑配置已保存");
+        return !token.isEmpty();
+    }
+
+    private void testBrain(Button testBtn) {
+        if (!saveBrainConfig(false)) {
+            actions.toast("先填令牌再测试");
+            return;
+        }
+        testBtn.setEnabled(false);
+        brainStatusTv.setVisibility(View.VISIBLE);
+        brainStatusTv.setText("正在连接整理大脑…");
+        final RemoteOrganizer.Config cfg = RemoteOrganizer.config(ctx);
+        new Thread(() -> {
+            String msg; boolean ok;
+            try {
+                String models = new RemoteOrganizer(cfg).testConnection();
+                msg = "连接成功 ✓ 可用模型：" + models;
+                ok = true;
+            } catch (OrganizeTypes.OrganizeException e) {
+                msg = "连接失败：" + e.getMessage();
+                ok = false;
+            }
+            prefs().edit().putLong(RemoteOrganizer.KEY_LAST_TEST, System.currentTimeMillis())
+                    .putBoolean(RemoteOrganizer.KEY_LAST_TEST_OK, ok).apply();
+            final String fMsg = msg;
+            ui.post(() -> {
+                testBtn.setEnabled(true);
+                if (brainStatusTv != null) brainStatusTv.setText(fMsg);
+                actions.toast(fMsg);
+            });
+        }, "brain-test").start();
+    }
+
+    // ---------- 本地 AI 整理（Qwen3 小模型 + 规则回退） ----------
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private TextView downloadProgressTv;
+
     private View aiCard() {
         LinearLayout card = Design.card(ctx, p);
-        card.addView(row("整理引擎", "本地规则 · 不联网"));
+        ModelManager.Tier selected = ModelManager.selectedTier(ctx);
+        boolean ready = ModelManager.isInstalled(ctx, selected);
+        card.addView(row("当前整理引擎", AutoOrganizer.activeEngineLabel(ctx)));
+        card.addView(row("本地小模型", ready
+                ? selected.displayName + " · 已就绪"
+                : "未下载（整理大脑/规则兜底）"));
         card.addView(Design.caption(ctx, p,
-                "摘要/要点/待办/标签由本机规则提取，不是大模型，正文不上传。"
-                + "将来接 Muse 时须经你授权才会发送。结果可改、确认后才保存，原文不动。"));
+                "TinyASR 转写后，本地小模型在本机生成标题/摘要/要点/标签并抽取行程，"
+                + "不上传录音与文字。模型独立下载、不打包进 APK、不进备份包；"
+                + "未下载或整理失败时自动回退本地规则整理并如实标注。"
+                + "行程必须在确认页逐条确认后才设提醒，没有自动入日历开关。"));
         card.addView(Design.divider(ctx, p));
-        card.addView(toggleRow("启用本地规则整理", "关掉后详情页「本地整理」与首页今日总结/待办提取不可用",
+        card.addView(toggleRow("转写后自动整理",
+                "原文先保存，再后台整理（大脑→本地小模型→规则）；关掉则只在详情页手动整理",
+                "llm_auto_organize", true));
+        card.addView(Design.divider(ctx, p));
+        card.addView(toggleRow("启用本地整理",
+                "关掉后详情页整理与首页今日总结/待办提取不可用",
                 "local_organize_enabled", true));
         card.addView(Design.divider(ctx, p));
         card.addView(toggleRow("保存时默认合并推荐标签", "整理页勾选框的默认值，保存前仍可改",
                 "organize_merge_tags", true));
+        card.addView(Design.divider(ctx, p));
+        card.addView(row("可用存储", BackupManager.humanSize(ModelManager.freeBytes(ctx))));
+        downloadProgressTv = Design.caption(ctx, p, "");
+        downloadProgressTv.setVisibility(View.GONE);
+        card.addView(downloadProgressTv);
+        for (ModelManager.Tier tier : ModelManager.TIERS) {
+            card.addView(Design.divider(ctx, p));
+            card.addView(tierRow(tier, selected));
+        }
+        card.addView(spacedCaption("模型来源：bartowski imatrix 量化（基于 Qwen/Qwen3，"
+                + "Apache-2.0），下载锁定版本并做 SHA-256 校验，校验通过才落盘。"
+                + "1.7B 档占用内存明显更高，设备内存不足时请用默认 0.6B 档。"));
         return card;
+    }
+
+    private View spacedCaption(String text) {
+        TextView tv = Design.caption(ctx, p, text);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = Design.dp(ctx, Design.GAP_S);
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
+    private View tierRow(ModelManager.Tier tier, ModelManager.Tier selected) {
+        LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, Design.dp(ctx, 8), 0, Design.dp(ctx, 8));
+        boolean installed = ModelManager.isInstalled(ctx, tier);
+        long have = ModelManager.downloadedBytes(ctx, tier);
+        boolean downloading = ModelManager.isDownloading(tier.id);
+        String status = installed
+                ? (tier.id.equals(selected.id) ? "已下载 · 使用中" : "已下载")
+                : downloading ? "下载中…"
+                : have > 0 ? "已下载 " + (have * 100 / tier.sizeBytes) + "%（可续传）"
+                : "未下载";
+        box.addView(row(tier.displayName, status));
+        box.addView(Design.caption(ctx, p, tier.version + " · "
+                + BackupManager.humanSize(tier.sizeBytes) + " · " + tier.license
+                + (tier.isDefault ? " · 默认档，不强制下载" : " · 主动选择才下载")));
+        LinearLayout btns = new LinearLayout(ctx);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        btns.setPadding(0, Design.dp(ctx, Design.GAP_S), 0, 0);
+        if (downloading) {
+            Button cancel = Design.ghostButton(ctx, p, "取消下载（保留断点）");
+            cancel.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
+            cancel.setOnClickListener(v -> {
+                ModelManager.cancelDownload();
+                actions.toast("已取消下载，断点保留");
+                ui.postDelayed(this::refresh, 600);
+            });
+            btns.addView(cancel);
+        } else if (!installed) {
+            Button dl = Design.primaryButton(ctx, p,
+                    have > 0 ? "继续下载" : "下载模型");
+            dl.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+            dl.setOnClickListener(v -> startDownload(tier));
+            btns.addView(dl);
+            if (have > 0) btns.addView(deleteButton(tier, "删除断点"));
+        } else {
+            if (!tier.id.equals(selected.id)) {
+                Button use = Design.primaryButton(ctx, p, "选用此档");
+                use.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+                use.setOnClickListener(v -> {
+                    AutoOrganizer.releaseEngine();
+                    ModelManager.selectTier(ctx, tier);
+                    actions.toast("已切换到 " + tier.displayName);
+                    refresh();
+                });
+                btns.addView(use);
+            }
+            btns.addView(deleteButton(tier, "卸载模型"));
+        }
+        box.addView(btns);
+        return box;
+    }
+
+    private Button deleteButton(ModelManager.Tier tier, String label) {
+        Button del = Design.ghostButton(ctx, p, label);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
+        lp.leftMargin = Design.dp(ctx, Design.GAP_S);
+        del.setLayoutParams(lp);
+        del.setOnClickListener(v -> Design.dialog(ctx)
+                .setTitle(label + "？")
+                .setMessage(tier.displayName + "\n只删模型文件，录音、转写与整理数据不受影响；"
+                        + "之后整理回退本地规则。")
+                .setPositiveButton("删除", (d, w) -> {
+                    AutoOrganizer.releaseEngine();
+                    boolean ok = ModelManager.uninstall(ctx, tier);
+                    actions.toast(ok ? "模型已卸载" : "卸载失败，文件可能被占用");
+                    refresh();
+                })
+                .setNegativeButton("取消", null).show());
+        return del;
+    }
+
+    private void startDownload(ModelManager.Tier tier) {
+        actions.toast("开始下载 " + tier.displayName + "（"
+                + BackupManager.humanSize(tier.sizeBytes) + "）");
+        ModelManager.download(ctx, tier, new ModelManager.Progress() {
+            @Override public void onProgress(ModelManager.Tier t, long done, long total) {
+                ui.post(() -> {
+                    if (downloadProgressTv != null) {
+                        downloadProgressTv.setVisibility(View.VISIBLE);
+                        downloadProgressTv.setText("下载 " + t.displayName + "："
+                                + BackupManager.humanSize(done) + " / "
+                                + BackupManager.humanSize(total)
+                                + "（" + (done * 100 / total) + "%）");
+                    }
+                });
+            }
+            @Override public void onDone(ModelManager.Tier t) {
+                ui.post(() -> {
+                    ModelManager.selectTier(ctx, t);
+                    actions.toast(t.displayName + " 下载完成，SHA-256 校验通过");
+                    refresh();
+                });
+            }
+            @Override public void onError(ModelManager.Tier t, String message) {
+                ui.post(() -> {
+                    actions.toast(message);
+                    refresh();
+                });
+            }
+        });
+        ui.postDelayed(this::refresh, 400);
     }
 
     // ---------- 数据与模型 ----------

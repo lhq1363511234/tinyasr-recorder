@@ -47,7 +47,8 @@ public final class DetailPage {
         void onShare(String title, long created, String body);
         void onEmail(String title, long created, String body);
         void onReminder(long entryId, String title);
-        void onOrganize(long entryId); // 模块7：本地规则整理
+        void onOrganize(long entryId); // 本地整理（小模型优先，规则回退）
+        void onConfirmEvents(long entryId); // 行程确认页
         void onOpenEntry(long id);
         void onChanged();               // 保存/删除后刷新列表与首页
         String categoryName(long id);
@@ -64,6 +65,7 @@ public final class DetailPage {
     private final LinearLayout content;   // 详情或编辑，二选一填充
     private final LinearLayout playerBar; // 底部固定播放条（详情且有音频时显示）
     private long entryId = -1;
+    public long currentEntryId() { return entryId; }
     private MediaPlayer player;
     private int durationMs; // 进详情页就预读总时长，不等点播放才显示
     private SeekBar seek;
@@ -127,6 +129,14 @@ public final class DetailPage {
         c.close(); return s;
     }
 
+    /** 某整理字段最新版本的来源（引擎标注）。 */
+    private String noteOrigin(long id, String kind) {
+        Cursor c = db.rawQuery("SELECT origin FROM edited_notes WHERE entry_id=? AND kind=?"
+                + " ORDER BY version DESC LIMIT 1", new String[]{String.valueOf(id), kind});
+        String s = c.moveToFirst() ? nz(c.getString(0)) : "";
+        c.close(); return s;
+    }
+
     private void saveNote(long id, String kind, String content) {
         if (content == null) content = "";
         if (content.equals(note(id, kind))) return; // 没改不升版本
@@ -174,13 +184,14 @@ public final class DetailPage {
         content.addView(spaced(Design.caption(ctx, pal, meta), 6));
         if (!e.tags.trim().isEmpty()) content.addView(spaced(tagRow(e.tags), 10));
 
-        // 摘要 / 要点 / 待办（独立字段，有才显示；AI 自动生成属模块7）
-        addNoteSection("摘要", note(id, "summary"));
-        addNoteSection("核心要点", note(id, "keypoints"));
-        addNoteSection("待办", note(id, "todos"));
-        addNoteSection("重要信息", note(id, "important"));
+        addOrganizeStatus(id);
+        // 摘要 / 要点 / 待办（独立字段，有才显示，标注引擎来源）
+        addNoteSection("摘要", note(id, "summary"), noteOrigin(id, "summary"));
+        addNoteSection("核心要点", note(id, "keypoints"), noteOrigin(id, "keypoints"));
+        addNoteSection("待办", note(id, "todos"), noteOrigin(id, "todos"));
+        addNoteSection("重要信息", note(id, "important"), noteOrigin(id, "important"));
         String kw = note(id, "keywords");
-        if (!kw.trim().isEmpty()) addNoteSection("关键词", kw.trim());
+        if (!kw.trim().isEmpty()) addNoteSection("关键词", kw.trim(), noteOrigin(id, "keywords"));
 
         // 整理稿（独立编辑，绝不覆盖原文）
         String edited = note(id, "edited");
@@ -226,8 +237,19 @@ public final class DetailPage {
             content.addView(hs);
         }
 
+        addNoteHistory(id);
         // 关联记录：手动关联 + 同分类/同标签建议
         addRelated(e);
+
+        // 待确认行程入口：候选确认前不写 reminders
+        int pending = OrganizeStore.pendingCount(db, id);
+        if (pending > 0) {
+            Button confirmBtn = Design.primaryButton(ctx, pal,
+                    "🗓 " + pending + " 条行程待确认（确认后才设提醒）");
+            confirmBtn.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
+            confirmBtn.setOnClickListener(v -> act.onConfirmEvents(id));
+            content.addView(spaced(confirmBtn, 20));
+        }
 
         // 操作区：主次分明——编辑整理为主按钮，本地整理次之，其余收「更多」菜单
         content.addView(spaced(Design.divider(ctx, pal), 24));
@@ -237,7 +259,10 @@ public final class DetailPage {
         elp.rightMargin = Design.dp(ctx, 8); editBtn.setLayoutParams(elp);
         editBtn.setOnClickListener(v -> showEdit(id));
         ops.addView(editBtn);
-        ops.addView(opBtn("本地整理", () -> act.onOrganize(id)));
+        boolean hasNotes = !note(id, "summary").isEmpty() || !note(id, "edited").isEmpty();
+        ops.addView(opBtn(hasNotes ? "重新整理"
+                        : AutoOrganizer.structuredEngineReady(ctx) ? "AI 整理" : "本地整理",
+                () -> act.onOrganize(id)));
         ops.addView(opBtn("更多", () -> showMoreMenu(e)));
         content.addView(spaced(ops, 12));
 
@@ -585,6 +610,8 @@ public final class DetailPage {
             if (title.isEmpty()) title = "无题";
             ContentValues cv = new ContentValues();
             cv.put("title", title);
+            // 手动改过的标题打标记，自动改名永不覆盖（新建条目同样视为手动）
+            if (e == null || !title.equals(e.title)) cv.put("title_manual", 1);
             cv.put("tags", tagsEt.getText().toString().trim());
             cv.put("category_id", selCat[0]);
             cv.put("updated", now);
@@ -660,10 +687,73 @@ public final class DetailPage {
         return tv;
     }
 
-    private void addNoteSection(String head, String body) {
+    private void addNoteSection(String head, String body) { addNoteSection(head, body, ""); }
+
+    private void addNoteSection(String head, String body, String origin) {
         if (body == null || body.trim().isEmpty()) return;
-        content.addView(sectionHead(head));
+        content.addView(sectionHead(head
+                + (origin == null || origin.isEmpty() ? ""
+                        : " · " + RemoteOrganizer.engineLabel(origin))));
         content.addView(readingText(body.trim()));
+    }
+
+    /** 整理状态卡：进行中/完成/回退失败可见（内存状态 + 审计兜底）。 */
+    private void addOrganizeStatus(long id) {
+        AutoOrganizer.Status st = AutoOrganizer.statusFor(id);
+        String text = null;
+        int color = pal.text2;
+        if (st != null && st.active()) {
+            long sec = Math.max(0, (System.currentTimeMillis() - st.startedAt) / 1000);
+            text = "⏳ " + st.engine + " 整理"
+                    + (st.phase == AutoOrganizer.Phase.QUEUED ? "排队中" : "进行中")
+                    + "（已 " + sec + " 秒），完成后这里自动更新。";
+            color = pal.brand;
+            // 进行中时定时刷新详情（用户停留本页也能看到完成）
+            final long fid = id;
+            ui.postDelayed(() -> { if (entryId == fid) show(fid); }, 5000);
+        } else if (st != null && st.phase == AutoOrganizer.Phase.FALLBACK) {
+            text = "⚠ AI 整理失败已回退本地规则：" + nz(st.message)
+                    + "。可点下方「重新整理」重试。";
+            color = pal.warning;
+        } else if (st != null && st.phase == AutoOrganizer.Phase.DONE && st.message != null) {
+            text = "整理完成（" + st.engine + "）。" + st.message;
+        }
+        if (text == null) return;
+        LinearLayout card = Design.card(ctx, pal);
+        card.addView(Design.text(ctx, pal, text, 14, color, false));
+        content.addView(spaced(card, 16));
+    }
+
+    /** 历史整理稿版本：全部 edited_notes 版本可点开查看（只读，不回滚覆盖）。 */
+    private void addNoteHistory(long id) {
+        Cursor c = db.rawQuery("SELECT kind,version,origin,created,content FROM edited_notes"
+                + " WHERE entry_id=? ORDER BY created DESC, version DESC LIMIT 60",
+                new String[]{String.valueOf(id)});
+        List<String[]> rows = new ArrayList<>();
+        while (c.moveToNext())
+            rows.add(new String[]{nz(c.getString(0)), String.valueOf(c.getInt(1)),
+                    nz(c.getString(2)), stamp(c.getLong(3)), nz(c.getString(4))});
+        c.close();
+        if (rows.size() <= 1) return;
+        content.addView(sectionHead("整理稿历史（" + rows.size() + " 个版本，点开查看）"));
+        java.util.Map<String, String> kindName = new java.util.HashMap<>();
+        kindName.put("summary", "摘要"); kindName.put("keypoints", "要点");
+        kindName.put("todos", "待办"); kindName.put("keywords", "关键词");
+        kindName.put("important", "重要信息"); kindName.put("edited", "整理稿");
+        for (String[] r : rows) {
+            String label = kindName.getOrDefault(r[0], r[0]) + " v" + r[1]
+                    + " · " + RemoteOrganizer.engineLabel(r[2]) + " · " + r[3];
+            TextView tv = Design.text(ctx, pal, "· " + label, 14, pal.text2, false);
+            tv.setPadding(0, Design.dp(ctx, 8), 0, Design.dp(ctx, 8));
+            tv.setContentDescription("查看历史版本 " + label);
+            Design.pressable(tv, pal);
+            final String fLabel = label, fContent = r[4];
+            tv.setOnClickListener(v -> Design.dialog(ctx).setTitle(fLabel)
+                    .setMessage(fContent.isEmpty() ? "（空）" : fContent)
+                    .setPositiveButton("知道了", null).show());
+            content.addView(tv);
+            content.addView(Design.divider(ctx, pal));
+        }
     }
 
     /** Bear 式正文：16sp、1.55 行高。 */
