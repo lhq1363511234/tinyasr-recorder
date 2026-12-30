@@ -40,6 +40,12 @@ jobs:
       # 才能装下 arm64-only 的 APK 并加载 TinyASR 的 arm64 .so。默认 target 可能不带翻译层，会装不上。
       - name: Run emulator and take screenshots
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          # 整理大脑真机链：令牌走仓库 secret（不进仓库/日志，Actions 自动打码）；
+          # 未设 secret 时脚本跳过大脑链，只拍界面。
+          BRAIN_TOKEN: ${{ secrets.BRAIN_TOKEN }}
+          BRAIN_URL: https://xhh.zh.kg
+          BRAIN_MODEL: Qwen3.8-Flash
         with:
           api-level: 34
           arch: x86_64
