@@ -258,4 +258,48 @@ public class LlmOrganizerTest {
         assertEquals(3, r.events.size());
         assertEquals(0, r.droppedEvents);
     }
+
+    // ---------- 中文种子行程：证据标点差异/T 格式/字符串置信度都不能挡住提醒 ----------
+    @Test public void chineseSeedEventSurvivesFormatDrift() throws Exception {
+        String body = "明天下午三点提醒我给妈妈打电话，这是第一次测试整理记忆库。";
+        String start = dayOffset(1, "15:00").replace(' ', 'T') + ":00";
+        String json = "{\"title\":\"提醒给妈妈打电话\",\"summary\":\"明天下午三点给妈妈打电话。\","
+                + "\"key_points\":[\"给妈妈打电话\"],\"tags\":[\"家庭\"],"
+                + "\"events\":[{\"title\":\"给妈妈打电话\",\"start\":\"" + start + "\",\"end\":null,"
+                + "\"location\":\"\",\"note\":\"\","
+                + "\"evidence\":\"明天下午三点，提醒我给妈妈打电话。\",\"confidence\":\"high\"}],"
+                + "\"todos\":[]}";
+        OrganizeTypes.Result r = organizerReturning(json).analyzeStructured(
+                "", body, System.currentTimeMillis(), Collections.emptyList());
+        assertEquals(1, r.events.size());
+        assertEquals(0, r.droppedEvents);
+        assertEquals(time(dayOffset(1, "15:00")), r.events.get(0).startAt);
+        assertTrue(r.events.get(0).defaultChecked);
+    }
+
+    // ---------- 证据翻译/改写仍丢弃（英文原文给中文证据） ----------
+    @Test public void translatedEvidenceStillDropped() throws Exception {
+        String body = "Remind me tomorrow at 3pm to call mom.";
+        String json = "{\"title\":\"打电话\",\"summary\":\"给妈妈打电话。\","
+                + "\"key_points\":[],\"tags\":[],"
+                + "\"events\":[{\"title\":\"给妈妈打电话\",\"start\":\"" + dayOffset(1, "15:00") + "\","
+                + "\"evidence\":\"明天下午三点提醒我给妈妈打电话\",\"confidence\":0.95}],\"todos\":[]}";
+        OrganizeTypes.Result r = organizerReturning(json).analyzeStructured(
+                "", body, System.currentTimeMillis(), Collections.emptyList());
+        assertEquals(0, r.events.size());
+        assertEquals(1, r.droppedEvents);
+    }
+
+    // ---------- 英文原文逐字证据 + 英文时间线索可通过 ----------
+    @Test public void englishVerbatimEvidencePasses() throws Exception {
+        String body = "Remind me tomorrow at 3pm to call mom.";
+        String json = "{\"title\":\"Call mom\",\"summary\":\"Call mom tomorrow 3pm.\","
+                + "\"key_points\":[],\"tags\":[],"
+                + "\"events\":[{\"title\":\"Call mom\",\"start\":\"" + dayOffset(1, "15:00") + "\","
+                + "\"evidence\":\"tomorrow at 3pm to call mom\",\"confidence\":0.9}],\"todos\":[]}";
+        OrganizeTypes.Result r = organizerReturning(json).analyzeStructured(
+                "", body, System.currentTimeMillis(), Collections.emptyList());
+        assertEquals(1, r.events.size());
+        assertTrue(r.events.get(0).defaultChecked);
+    }
 }
