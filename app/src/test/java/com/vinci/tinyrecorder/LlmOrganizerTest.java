@@ -9,6 +9,7 @@ import org.junit.Test;
 
 import java.text.SimpleDateFormat;
 import java.util.Arrays;
+import java.util.Calendar;
 import java.util.Collections;
 import java.util.Locale;
 
@@ -22,6 +23,14 @@ public class LlmOrganizerTest {
 
     private static long time(String s) throws Exception {
         return new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).parse(s).getTime();
+    }
+
+    /** 相对今天偏移 days 天的 "yyyy-MM-dd HH:mm"（防写死日期过期成过去时间）。 */
+    private static String dayOffset(int days, String hhmm) {
+        Calendar c = Calendar.getInstance();
+        c.add(Calendar.DAY_OF_MONTH, days);
+        return new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(c.getTime())
+                + " " + hhmm;
     }
 
     private static LlmOrganizer organizerReturning(final String json) {
@@ -61,16 +70,16 @@ public class LlmOrganizerTest {
         String body = "明天上午九点在仓库盘点茶叶库存。记得给茶农打电话确认数量。";
         String json = "{\"title\":\"仓库盘点\",\"summary\":\"明天盘点茶叶库存，并给茶农打电话。\","
                 + "\"key_points\":[\"盘点茶叶库存\"],\"tags\":[\"茶叶\",\"盘点\"],"
-                + "\"events\":[{\"title\":\"仓库盘点\",\"start\":\"2026-12-31 09:00\",\"end\":null,"
+                + "\"events\":[{\"title\":\"仓库盘点\",\"start\":\"" + dayOffset(1, "09:00") + "\",\"end\":null,"
                 + "\"location\":\"仓库\",\"note\":\"\",\"evidence\":\"明天上午九点在仓库盘点茶叶库存\","
                 + "\"confidence\":0.92}],"
                 + "\"todos\":[{\"title\":\"给茶农打电话确认数量\","
                 + "\"evidence\":\"记得给茶农打电话确认数量\",\"confidence\":0.88}]}";
         OrganizeTypes.Result r = organizerReturning(json).analyzeStructured(
-                "", body, time("2026-12-30 07:00"), Collections.emptyList());
+                "", body, System.currentTimeMillis(), Collections.emptyList());
         assertEquals("test/fake-model", r.origin);
         assertEquals(1, r.events.size());
-        assertEquals(time("2026-12-31 09:00"), r.events.get(0).startAt);
+        assertEquals(time(dayOffset(1, "09:00")), r.events.get(0).startAt);
         assertEquals("仓库", r.events.get(0).location);
         assertTrue(r.events.get(0).defaultChecked);
         assertEquals(1, r.todos.size());
@@ -82,11 +91,11 @@ public class LlmOrganizerTest {
         String body = "今天聊了聊茶叶行情，没有具体安排。";
         String json = "{\"title\":\"茶叶行情\",\"summary\":\"聊了茶叶行情。\","
                 + "\"key_points\":[],\"tags\":[],"
-                + "\"events\":[{\"title\":\"去机场接人\",\"start\":\"2027-01-01 10:00\","
+                + "\"events\":[{\"title\":\"去机场接人\",\"start\":\"" + dayOffset(1, "10:00") + "\","
                 + "\"evidence\":\"明天去机场接人\",\"confidence\":0.95}],"
                 + "\"todos\":[{\"title\":\"买机票\",\"evidence\":\"记得买机票\",\"confidence\":0.9}]}";
         OrganizeTypes.Result r = organizerReturning(json).analyzeStructured(
-                "", body, time("2026-12-30 07:00"), Collections.emptyList());
+                "", body, System.currentTimeMillis(), Collections.emptyList());
         assertEquals(0, r.events.size());
         assertEquals(0, r.todos.size());
         assertEquals(1, r.droppedEvents);
@@ -100,7 +109,7 @@ public class LlmOrganizerTest {
                 + "\"tags\":[],\"events\":[{\"title\":\"寄样品给客户\",\"start\":\"下周\","
                 + "\"evidence\":\"回头有空把样品寄给客户看看\",\"confidence\":0.8}],\"todos\":[]}";
         OrganizeTypes.Result r = organizerReturning(json).analyzeStructured(
-                "", body, time("2026-12-30 07:00"), Collections.emptyList());
+                "", body, System.currentTimeMillis(), Collections.emptyList());
         assertEquals(0, r.events.size());
         assertEquals(1, r.todos.size());
     }
@@ -109,11 +118,11 @@ public class LlmOrganizerTest {
     @Test public void inventedLocationCleared() throws Exception {
         String body = "后天下午三点开会讨论预算。";
         String json = "{\"title\":\"预算会\",\"summary\":\"讨论预算。\",\"key_points\":[],\"tags\":[],"
-                + "\"events\":[{\"title\":\"预算会\",\"start\":\"2027-01-01 15:00\","
+                + "\"events\":[{\"title\":\"预算会\",\"start\":\"" + dayOffset(2, "15:00") + "\","
                 + "\"location\":\"北京国贸\",\"evidence\":\"后天下午三点开会讨论预算\","
                 + "\"confidence\":0.9}],\"todos\":[]}";
         OrganizeTypes.Result r = organizerReturning(json).analyzeStructured(
-                "", body, time("2026-12-30 07:00"), Collections.emptyList());
+                "", body, System.currentTimeMillis(), Collections.emptyList());
         assertEquals(1, r.events.size());
         assertEquals("", r.events.get(0).location);
     }
@@ -224,10 +233,10 @@ public class LlmOrganizerTest {
     @Test public void inventedTimeEventDropped() throws Exception {
         String body = "今天天气不错，茶也好喝，心情很好。";
         String json = "{\"title\":\"天气\",\"summary\":\"天气不错。\",\"key_points\":[],"
-                + "\"tags\":[],\"events\":[{\"title\":\"喝茶\",\"start\":\"2026-12-30 15:00\","
+                + "\"tags\":[],\"events\":[{\"title\":\"喝茶\",\"start\":\"" + dayOffset(0, "15:00") + "\","
                 + "\"evidence\":\"茶也好喝\",\"confidence\":0.9}],\"todos\":[]}";
         OrganizeTypes.Result r = organizerReturning(json).analyzeStructured(
-                "", body, time("2026-12-30 07:00"), Collections.emptyList());
+                "", body, System.currentTimeMillis(), Collections.emptyList());
         assertEquals(0, r.events.size());
         assertEquals(1, r.droppedEvents);
     }
@@ -238,14 +247,14 @@ public class LlmOrganizerTest {
                 + "晚上八点跟老王吃饭，就这样。";
         String json = "{\"title\":\"明日安排\",\"summary\":\"仓库、茶厂、晚饭。\","
                 + "\"key_points\":[],\"tags\":[],\"events\":["
-                + "{\"title\":\"去仓库\",\"start\":\"2026-12-31 09:00\","
+                + "{\"title\":\"去仓库\",\"start\":\"" + dayOffset(1, "09:00") + "\","
                 + "\"evidence\":\"明天九点，先去仓库\",\"confidence\":0.85},"
-                + "{\"title\":\"去茶厂\",\"start\":\"2026-12-31 15:00\","
+                + "{\"title\":\"去茶厂\",\"start\":\"" + dayOffset(1, "15:00") + "\","
                 + "\"evidence\":\"下午三点去茶厂\",\"confidence\":0.85},"
-                + "{\"title\":\"跟老王吃饭\",\"start\":\"2026-12-31 20:00\","
+                + "{\"title\":\"跟老王吃饭\",\"start\":\"" + dayOffset(1, "20:00") + "\","
                 + "\"evidence\":\"晚上八点跟老王吃饭\",\"confidence\":0.85}],\"todos\":[]}";
         OrganizeTypes.Result r = organizerReturning(json).analyzeStructured(
-                "", body, time("2026-12-30 07:00"), Collections.emptyList());
+                "", body, System.currentTimeMillis(), Collections.emptyList());
         assertEquals(3, r.events.size());
         assertEquals(0, r.droppedEvents);
     }

@@ -9,6 +9,7 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 import java.text.SimpleDateFormat;
+import java.util.Calendar;
 import java.util.Collections;
 import java.util.Locale;
 
@@ -21,6 +22,13 @@ public class RemoteOrganizerTest {
 
     private static long time(String s) throws Exception {
         return new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).parse(s).getTime();
+    }
+
+    private static String dayOffset(int days, String hhmm) {
+        Calendar c = Calendar.getInstance();
+        c.add(Calendar.DAY_OF_MONTH, days);
+        return new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(c.getTime())
+                + " " + hhmm;
     }
 
     private static RemoteOrganizer.Config cfg() {
@@ -92,16 +100,16 @@ public class RemoteOrganizerTest {
         String body = "明天上午九点在仓库盘点茶叶。记得买包装袋。";
         String json = "<think>\n\n</think>{\"title\":\"仓库盘点\",\"summary\":\"明天盘点茶叶并买包装袋。\","
                 + "\"key_points\":[\"盘点茶叶\"],\"tags\":[\"茶叶\"],"
-                + "\"events\":[{\"title\":\"仓库盘点\",\"start\":\"2026-12-31 09:00\",\"end\":null,"
+                + "\"events\":[{\"title\":\"仓库盘点\",\"start\":\"" + dayOffset(1, "09:00") + "\",\"end\":null,"
                 + "\"location\":\"仓库\",\"note\":\"\",\"evidence\":\"明天上午九点在仓库盘点茶叶\","
                 + "\"confidence\":0.92},"
-                + "{\"title\":\"编造事项\",\"start\":\"2026-12-31 20:00\",\"end\":null,"
+                + "{\"title\":\"编造事项\",\"start\":\"" + dayOffset(1, "20:00") + "\",\"end\":null,"
                 + "\"location\":\"\",\"note\":\"\",\"evidence\":\"晚上去机场接人\",\"confidence\":0.9}],"
                 + "\"todos\":[{\"title\":\"买包装袋\",\"evidence\":\"记得买包装袋\",\"confidence\":0.88}]}";
         FakeTransport fake = new FakeTransport(chatResp(json));
         RemoteOrganizer org = new RemoteOrganizer(cfg(), fake);
         OrganizeTypes.Result r = org.analyzeStructured(
-                "", body, time("2026-12-30 07:00"), Collections.emptyList());
+                "", body, System.currentTimeMillis(), Collections.emptyList());
         assertEquals("https://llm.opctoai.xyz/v1/chat/completions", fake.lastUrl);
         assertEquals("test-token", fake.lastToken);
         assertEquals("cir-llm:huihui-qwen3-14b", r.origin);
