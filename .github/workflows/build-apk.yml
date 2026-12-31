@@ -55,8 +55,17 @@ jobs:
           gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --console=plain 2>&1 | tee build-log.txt
           echo "GRADLE_RC=$?" >> build-log.txt
           tail -n 50 build-log.txt
+      # 只在构建成功时 publish：失败时 force-push 会把 apk-output 里上一个可用 APK 清掉，
+      # 只剩 build-log。失败日志走下面的 artifact，不动 apk-output。
+      - name: Upload build log on failure
+        if: failure() && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build-log.txt
+          if-no-files-found: ignore
       - name: Publish output to apk-output branch
-        if: always() && github.event_name != 'pull_request'
+        if: success() && github.event_name != 'pull_request'
         run: |
           rm -rf /tmp/out && mkdir -p /tmp/out
           cp build-log.txt /tmp/out/ || echo "gradle step did not run; earlier step failed" > /tmp/out/build-log.txt
