@@ -305,7 +305,7 @@ organize_chain() { # 已在种子详情页时跑整理链
 if tap_needle exact "知识库" "底栏知识库"; then
   shot 02-knowledge "知识库"
   if [ "$seed_db_ok" = 1 ]; then
-    if tap_needle exact "ScreenshotSeed" "种子条目"; then
+    if tap_needle contains "ScreenshotSeed" "种子条目"; then
       seed_ok=1
       organize_chain
     else
