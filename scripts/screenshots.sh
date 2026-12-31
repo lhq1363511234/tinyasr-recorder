@@ -181,15 +181,18 @@ wait_text() { # $1=文案 $2=最长秒
 }
 
 # ---------- 启动 ----------
+# 顺序定死（2026-12-31 screenshots #18 失败教训）：先清数据，再注入配置，
+# 清完重新预授权限（pm clear 会撤销 workflow 里先授的权限），最后只启动一次。
+# 注入前绝不先启动 App：首启会弹权限框，force-stop 后任务已死，授权完落回桌面。
 adb shell pm clear "$PKG" >/dev/null 2>&1 || true
+adb shell pm grant "$PKG" android.permission.RECORD_AUDIO >/dev/null 2>&1 || true
+adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
 # 整理大脑真机链验证：BRAIN_TOKEN 由 workflow secret 注入（不进仓库/日志），
 # 写进 App 的 settings prefs（debug 包 run-as 可写），等同用户在设置页填好保存。
 BRAIN_URL="${BRAIN_URL:-https://xhh.zh.kg}"
 BRAIN_MODEL="${BRAIN_MODEL:-Qwen3.8-Flash}"
 if [ -n "${BRAIN_TOKEN:-}" ]; then
   log "注入整理大脑配置（地址/模型见 workflow，令牌不打印）"
-  adb shell am start -n "$PKG/.MainActivity" >/dev/null 2>&1; sleep 5
-  adb shell am force-stop "$PKG" >/dev/null 2>&1; sleep 1
   # XML 转义令牌后经 stdin 写入，避免出现在命令行/日志
   python3 -c 'import os,xml.sax.saxutils as x; print(x.escape(os.environ["BRAIN_TOKEN"]))' > "$OUT/.tok.xml"
   adb shell "run-as $PKG mkdir -p shared_prefs" >/dev/null 2>&1 || true
@@ -209,12 +212,26 @@ fi
 adb logcat -c >/dev/null 2>&1 || true
 adb shell am start -n "$PKG/.MainActivity" >/dev/null 2>&1
 sleep 6
-# 首次启动可能弹权限框，模拟器抖动还会叠 Pixel Launcher ANR 框，且出现有延迟：
-# 预授已在 workflow 用 install -g + pm grant 做过，这里多轮兜底点掉（约 10 秒窗口）
+# 模拟器抖动可能叠 Pixel Launcher ANR 框且出现有延迟，多轮兜底点掉（约 10 秒窗口）。
+# 权限已在清数据后预授，正常不该再弹权限框；弹了也由 dismiss_dialogs 点掉。
 for i in 1 2 3 4 5; do
   dismiss_dialogs
   sleep 2
 done
+# 前台校验：不在记得就再拉一次并记 missing，绝不拿启动器截图冒充首页（#18 就是这么废的）
+if dump_ui "$OUT/.fg.xml" && ! grep -q "package=\"$PKG\"" "$OUT/.fg.xml"; then
+  miss "启动后前台不是记得（疑落回桌面），重试启动一次"
+  adb shell am start -n "$PKG/.MainActivity" >/dev/null 2>&1
+  sleep 6
+  dismiss_dialogs
+  if dump_ui "$OUT/.fg.xml" && ! grep -q "package=\"$PKG\"" "$OUT/.fg.xml"; then
+    miss "重试后前台仍不是记得，见 01-home 截图与 logcat"
+  else
+    log "重试启动后已进入记得前台"
+  fi
+else
+  log "已进入记得前台"
+fi
 
 shot 01-home "首页"
 
