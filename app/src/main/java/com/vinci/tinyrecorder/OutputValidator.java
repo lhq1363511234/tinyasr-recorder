@@ -120,18 +120,33 @@ public final class OutputValidator {
         r.todos.add(t);
     }
 
-    /** evidence 逐字命中：至少 4 字（防「嗯那个」式无信息证据）、且为原文连续子串。 */
+    /**
+     * evidence 逐字命中：至少 4 字（防「嗯那个」式无信息证据）、且为原文连续子串。
+     * 只容忍格式差异——空白/标点/引号不计（模型常自加句号或改全半角），
+     * 字本身必须逐字同序出现；翻译、概括、同义改写仍不通过，整条丢弃。
+     */
     static boolean evidenceOk(String evidence, String body) {
-        return evidence != null && evidence.trim().length() >= 4
-                && body.contains(evidence.trim());
+        if (evidence == null || body == null) return false;
+        String ev = normalizeEvidence(evidence);
+        return ev.length() >= 4 && normalizeEvidence(body).contains(ev);
     }
 
-    /** 严格解析 yyyy-MM-dd HH:mm（本地时区）；非法/越界返回 -1，不做任何猜测修正。 */
+    /** 去掉空白与标点引号，只留字本身做逐字比对。 */
+    static String normalizeEvidence(String s) {
+        return s.replaceAll("[\\s，。；：、,.!?！？;:'\"“”‘’「」『』（）()【】\\[\\]…—\\-·]+", "");
+    }
+
+    /**
+     * 解析 yyyy-MM-dd HH:mm（本地时区）；容忍云端模型格式漂移：
+     * T 分隔（2027-01-02T15:00）、带秒、斜杠日期。非法/越界返回 -1，不猜日期本身。
+     */
     static long parseTime(String s) {
         if (s == null) return -1;
-        String v = s.trim();
+        String v = s.trim().replace('T', ' ').replace('/', '-');
+        if (v.endsWith("Z") || v.endsWith("z")) v = v.substring(0, v.length() - 1).trim();
         if (v.isEmpty() || "null".equalsIgnoreCase(v)) return -1;
-        SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
+        SimpleDateFormat f = new SimpleDateFormat(
+                v.length() > 16 ? "yyyy-MM-dd HH:mm:ss" : "yyyy-MM-dd HH:mm", Locale.US);
         f.setLenient(false);
         try {
             long t = f.parse(v).getTime();
@@ -154,14 +169,18 @@ public final class OutputValidator {
         if (evidence == null || createdAtMs <= 0) return startMs;
         if (evidence.matches(".*\\d{4}[-/年].*") || evidence.matches(".*\\d{1,2}月\\d{1,2}日.*"))
             return startMs;
+        String ev = evidence.toLowerCase(Locale.US);
         int offset;
-        if (evidence.contains("后天")) offset = 2;
-        else if (evidence.contains("明天") || evidence.contains("明早")
-                || evidence.contains("明晚")) offset = 1;
+        if (evidence.contains("后天") || ev.contains("day after tomorrow")) offset = 2;
+        else if (evidence.contains("明天") || evidence.contains("明日")
+                || evidence.contains("明早") || evidence.contains("明晚")
+                || ev.contains("tomorrow")) offset = 1;
         else if (evidence.contains("前天")) offset = -2;
-        else if (evidence.contains("昨天") || evidence.contains("昨晚")) offset = -1;
+        else if (evidence.contains("昨天") || evidence.contains("昨晚")
+                || ev.contains("yesterday")) offset = -1;
         else if (evidence.contains("今天") || evidence.contains("今晚")
-                || evidence.contains("今早")) offset = 0;
+                || evidence.contains("今早") || ev.contains("today")
+                || ev.contains("tonight")) offset = 0;
         else return startMs;
         Calendar expected = Calendar.getInstance();
         expected.setTimeInMillis(createdAtMs);
@@ -178,8 +197,10 @@ public final class OutputValidator {
     }
 
     private static final java.util.regex.Pattern TIME_CUE = java.util.regex.Pattern.compile(
-            "点|:\\d|上午|下午|晚上|早上|中午|凌晨|傍晚|明天|后天|今天|今晚|今早|昨天|昨晚"
-            + "|周[一二三四五六日天]|星期|下周|\\d{1,2}月\\d{1,2}日|\\d{4}[-/]");
+            "点|:\\d|上午|下午|晚上|早上|中午|凌晨|傍晚|明天|明日|后天|今天|今晚|今早|昨天|昨晚"
+            + "|周[一二三四五六日天]|星期|下周|\\d{1,2}月\\d{1,2}日|\\d{4}[-/]"
+            + "|tomorrow|today|tonight|yesterday|next week|\\d{1,2}\\s*(am|pm)\\b",
+            java.util.regex.Pattern.CASE_INSENSITIVE);
 
     static boolean hasTimeCue(String evidence) {
         return evidence != null && TIME_CUE.matcher(evidence).find();

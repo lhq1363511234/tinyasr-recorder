@@ -146,8 +146,27 @@ public final class OutputParser {
         return v instanceof String ? ((String) v).trim() : "";
     }
 
+    /**
+     * confidence 容忍云端格式漂移：数字照用；数字字符串解析；
+     * "high"/"medium"/"low" 映射 0.9/0.6/0.3（否则变 0 会让行程默认不勾选、设不了提醒）。
+     */
     private static double optConfidence(JSONObject o) {
-        double c = o.optDouble("confidence", 0);
+        Object v = o.opt("confidence");
+        double c;
+        if (v instanceof Number) {
+            c = ((Number) v).doubleValue();
+        } else if (v instanceof String) {
+            String s = ((String) v).trim().toLowerCase(java.util.Locale.US);
+            if (s.equals("high") || s.equals("高")) c = 0.9;
+            else if (s.equals("medium") || s.equals("mid") || s.equals("中")) c = 0.6;
+            else if (s.equals("low") || s.equals("低")) c = 0.3;
+            else {
+                try { c = Double.parseDouble(s); }
+                catch (NumberFormatException e) { return 0; }
+            }
+        } else {
+            return 0;
+        }
         if (Double.isNaN(c) || c < 0) return 0;
         return Math.min(c, 1.0);
     }
